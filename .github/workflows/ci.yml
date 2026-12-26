@@ -89,7 +89,7 @@ jobs:
         run: PAPER_TERM_BUNDLE_ONLY=1 ./scripts/run.sh
 
       - name: Setup Node.js 22 for pi extension verification
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
 
