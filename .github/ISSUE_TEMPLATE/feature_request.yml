@@ -1,0 +1,53 @@
+name: Feature Request
+description: Propose a new capability, workflow improvement, or enhancement for PaperTerm.
+title: "[Feature]: "
+labels: ["type: feature", "status: needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an idea that would make reading papers alongside terminal AI agents even better? Share it below!
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Reading Workflow Gap
+      description: What research or reading task is currently difficult or missing?
+      placeholder: When reading long textbooks with multiple figures...
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the UX, shortcut, protocol field, or agent behavior you have in mind.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Primary Area
+      options:
+        - "PaperCore / MuPDF PDF Reader"
+        - "PaperLibrary / Local Search & Zotero Sync"
+        - "AgentBridge / Live Context & Deep Links"
+        - "TerminalKit / Ghostty Metal & PTY"
+        - "PiExtension / Reading Companion & MathJax"
+        - "PaperTermApp / macOS UI, Menus & Settings"
+        - "Packaging / Distribution / Localization"
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any workarounds or alternative designs you considered.
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context
+      description: Mockups, links, or related tools/standards.

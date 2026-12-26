@@ -1,0 +1,43 @@
+# macOS & Xcode
+.DS_Store
+xcuserdata/
+DerivedData/
+*.xcodeproj
+
+# SwiftPM & build artifacts
+/.build
+/.swiftpm
+/Packages
+.paper_term_build/
+PaperTerm.app/
+.vendor/
+dist/
+*.dSYM/
+
+# Packaging & release archives
+*.dmg
+*.zip
+*.pkg
+
+# Signing credentials & local environment secrets
+*.p12
+*.p8
+*.cer
+*.key
+*.provisionprofile
+.env
+.env.*
+
+# Local databases & runtime files
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Tooling & editors
+node_modules/
+.vscode/
+.idea/
+
+# Local AI agent instructions (not published)
+AGENTS.md
+.agents/

@@ -1,0 +1,302 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release semver without leading 'v' (e.g. 0.1.0-preview or 0.1.0)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        required: false
+        default: true
+        type: boolean
+      build_number:
+        description: "Optional CFBundleVersion override (defaults to github.run_number)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PI_AGENT_VERSION: "1.7.0"
+  MUPDF_VERSION: "1.28.7"
+  MUPDF_SHA256: "4052527c5064dc15033f8c2d842665afd409be520c9f52945ef703e5dec9d3ea"
+
+jobs:
+  build-and-release:
+    name: Package & Publish macOS Release (arm64)
+    # macos-26 runs on Apple Silicon (arm64) with Xcode 26 / Swift 6.2.
+    # macOS 27+ APIs are guarded behind #if compiler(>=6.4); bump runner to macos-27
+    # when GitHub-hosted macOS 27 runners become generally available.
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version & metadata
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            VERSION="${INPUT_VERSION#v}"
+            TAG="v${VERSION}"
+            PRERELEASE="${INPUT_PRERELEASE}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+            if [[ "${VERSION}" == *-* ]]; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
+          fi
+          BUILD_NUM="${INPUT_BUILD_NUMBER:-${GITHUB_RUN_NUMBER}}"
+          ARCH="$(uname -m)"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "prerelease=${PRERELEASE}" >> "${GITHUB_OUTPUT}"
+          echo "build_number=${BUILD_NUM}" >> "${GITHUB_OUTPUT}"
+          echo "arch=${ARCH}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved release: tag=${TAG} version=${VERSION} build=${BUILD_NUM} arch=${ARCH} prerelease=${PRERELEASE}"
+
+      - name: Cache static MuPDF build (.vendor/mupdf)
+        uses: actions/cache@v4
+        with:
+          path: .vendor/mupdf
+          key: mupdf-${{ runner.arch }}-${{ hashFiles('scripts/build-mupdf.sh') }}
+
+      - name: Cache SwiftPM artifacts & checkouts
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build/artifacts
+            .build/checkouts
+          key: swiftpm-${{ runner.arch }}-${{ hashFiles('Package.resolved') }}
+          restore-keys: |
+            swiftpm-${{ runner.arch }}-
+
+      - name: Build MuPDF static archive & prune build intermediates
+        run: |
+          ./scripts/build-mupdf.sh
+          rm -rf .vendor/src .vendor/cache
+
+      - name: Run quality gates (lint & unit tests)
+        run: |
+          ./scripts/lint.sh
+          ./scripts/test.sh
+
+      - name: Detect Apple Developer ID signing & notarization secrets
+        id: signing
+        env:
+          CERT_P12: ${{ secrets.MACOS_DEVELOPER_ID_CERT_P12 }}
+          SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          if [[ -n "${CERT_P12}" && -n "${SIGNING_IDENTITY}" ]]; then
+            echo "mode=developer-id" >> "${GITHUB_OUTPUT}"
+            if [[ -n "${NOTARY_KEY_P8}" && -n "${NOTARY_KEY_ID}" && -n "${NOTARY_ISSUER_ID}" ]]; then
+              echo "notarize=true" >> "${GITHUB_OUTPUT}"
+            else
+              echo "notarize=false" >> "${GITHUB_OUTPUT}"
+            fi
+          else
+            echo "mode=adhoc" >> "${GITHUB_OUTPUT}"
+            echo "notarize=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Import Apple Developer ID certificate into ephemeral keychain
+        if: steps.signing.outputs.mode == 'developer-id'
+        env:
+          CERT_P12: ${{ secrets.MACOS_DEVELOPER_ID_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_CERT_PASSWORD }}
+          NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+          NOTARIZE_ENABLED: ${{ steps.signing.outputs.notarize }}
+        run: |
+          KEYCHAIN_PATH="${RUNNER_TEMP}/paperterm-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          CERT_PATH="${RUNNER_TEMP}/developer-id.p12"
+
+          printf '%s' "${CERT_P12}" | base64 --decode > "${CERT_PATH}"
+          chmod 600 "${CERT_PATH}"
+
+          security create-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+          security import "${CERT_PATH}" \
+            -P "${CERT_PASSWORD}" \
+            -A -t cert -f pkcs12 \
+            -k "${KEYCHAIN_PATH}"
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s -k "${KEYCHAIN_PASSWORD}" \
+            "${KEYCHAIN_PATH}"
+
+          # Prepend ephemeral keychain to user search list without discarding system keychains.
+          EXISTING_KEYCHAINS=()
+          while IFS= read -r line; do
+            cleaned="$(echo "${line}" | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')"
+            if [[ -n "${cleaned}" ]]; then
+              EXISTING_KEYCHAINS+=("${cleaned}")
+            fi
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "${KEYCHAIN_PATH}" "${EXISTING_KEYCHAINS[@]}"
+          security find-identity -v -p codesigning "${KEYCHAIN_PATH}"
+
+          if [[ "${NOTARIZE_ENABLED}" == "true" ]]; then
+            NOTARY_KEY_PATH="${RUNNER_TEMP}/AuthKey.p8"
+            printf '%s' "${NOTARY_KEY_P8}" | base64 --decode > "${NOTARY_KEY_PATH}"
+            chmod 600 "${NOTARY_KEY_PATH}"
+          fi
+
+      - name: Package PaperTerm release (DMG, ZIP & SHA256SUMS.txt)
+        env:
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          NOTARIZE_ENABLED: ${{ steps.signing.outputs.notarize }}
+          RAW_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          RAW_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          RAW_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          if [[ "${SIGNING_MODE}" == "developer-id" ]]; then
+            export DEVELOPER_ID_IDENTITY="${RAW_SIGNING_IDENTITY}"
+            if [[ "${NOTARIZE_ENABLED}" == "true" ]]; then
+              export APPLE_NOTARY_KEY_PATH="${RUNNER_TEMP}/AuthKey.p8"
+              export APPLE_NOTARY_KEY_ID="${RAW_NOTARY_KEY_ID}"
+              export APPLE_NOTARY_ISSUER_ID="${RAW_NOTARY_ISSUER_ID}"
+            fi
+          fi
+
+          ./scripts/package-release.sh \
+            --version "${{ steps.meta.outputs.version }}" \
+            --build "${{ steps.meta.outputs.build_number }}" \
+            --output-dir dist
+
+          ls -lh dist/
+          (cd dist && shasum -a 256 -c SHA256SUMS.txt)
+
+      - name: Setup Node.js 22 & verify bundled pi extension
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run extension, bundle parity & release binary render verification
+        run: |
+          npm install -g "@earendil-works/pi-coding-agent@${PI_AGENT_VERSION}"
+          command -v pi
+          ln -s "${PWD}/dist/PaperTerm.app" "${PWD}/PaperTerm.app"
+          trap 'rm -f "${PWD}/PaperTerm.app"' EXIT
+          ./scripts/verify-extension.sh
+
+      - name: Generate release notes
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          ARCH: ${{ steps.meta.outputs.arch }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          NOTARIZE_ENABLED: ${{ steps.signing.outputs.notarize }}
+        run: |
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          {
+            echo "## PaperTerm ${TAG}"
+            echo ""
+            echo "**Read papers on the left. Ask your terminal AI agent on the right.**  "
+            echo "左栏原生极速看论文，右栏直接问终端 Agent"
+            echo ""
+
+            if [[ "${SIGNING_MODE}" == "developer-id" && "${NOTARIZE_ENABLED}" == "true" ]]; then
+              echo "### Installation (Signed & Notarized)"
+              echo ""
+              echo "1. Download \`PaperTerm-${VERSION}-${ARCH}.dmg\` (or \`.zip\`) and drag **PaperTerm.app** to \`/Applications\`."
+              echo "2. This build is signed with an Apple Developer ID certificate, notarized via \`notarytool\`, and stapled."
+            elif [[ "${SIGNING_MODE}" == "developer-id" ]]; then
+              echo "### Installation (Developer ID Signed)"
+              echo ""
+              echo "1. Download \`PaperTerm-${VERSION}-${ARCH}.dmg\` (or \`.zip\`) and drag **PaperTerm.app** to \`/Applications\`."
+              echo "2. This build is signed with an Apple Developer ID certificate (Apple Notarization was not enabled for this build)."
+            else
+              echo "### Installation (Unsigned / Ad-Hoc Preview Build)"
+              echo ""
+              echo "> **Note on macOS Gatekeeper:** This preview release is ad-hoc signed rather than Apple Developer ID notarized."
+              echo "> After dragging **PaperTerm.app** to \`/Applications\`, run this command once in Terminal before launching:"
+              echo ">"
+              echo "> \`\`\`bash"
+              echo "> xattr -dr com.apple.quarantine /Applications/PaperTerm.app"
+              echo "> \`\`\`"
+            fi
+
+            echo ""
+            echo "### Quickstart with \`pi\` (Optional)"
+            echo ""
+            echo "\`\`\`bash"
+            echo "npm install -g @earendil-works/pi-coding-agent"
+            echo "\`\`\`"
+            echo ""
+            echo "PaperTerm also works with Claude Code (\`claude\`), Codex (\`codex\`), or any CLI agent via Shell tabs (\`⌘⇧T\`)."
+            echo ""
+            echo "### SHA-256 Checksums"
+            echo ""
+            echo "\`\`\`text"
+            cat dist/SHA256SUMS.txt
+            echo "\`\`\`"
+            echo ""
+            echo "### License & Corresponding Source (GNU AGPL-3.0-or-later)"
+            echo ""
+            echo "PaperTerm is distributed under the **GNU Affero General Public License v3.0 or later (\`AGPL-3.0-or-later\`)**."
+            echo "Complete Corresponding Source for this release:"
+            echo "- **PaperTerm (${TAG}):** https://github.com/l1jiahao/PaperTerm/archive/refs/tags/${TAG}.tar.gz"
+            echo "- **MuPDF ${MUPDF_VERSION}:** https://mupdf.com/downloads/archive/mupdf-${MUPDF_VERSION}-source.tar.gz (SHA-256: \`${MUPDF_SHA256}\`)"
+            echo "- **Lakr233/libghostty-spm:** https://github.com/Lakr233/libghostty-spm/tree/02251de7ba9568b299058ab799e61adb4e068682"
+            echo "- **ghostty-org/ghostty:** https://github.com/ghostty-org/ghostty/tree/5123a918e0fcac363bbeeb8fbb906a72eaa7a6d8"
+            echo "- **Lakr233/DisplayLink:** https://github.com/Lakr233/DisplayLink/tree/3.0.2"
+          } > "${NOTES_FILE}"
+          cat "${NOTES_FILE}"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          ASSETS=(dist/PaperTerm-*.dmg dist/PaperTerm-*.zip dist/SHA256SUMS.txt)
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${ASSETS[@]}" --clobber
+            gh release edit "${TAG}" --title "PaperTerm ${TAG}" --notes-file "${NOTES_FILE}"
+          else
+            EXTRA_FLAGS=()
+            if [[ "${PRERELEASE}" == "true" ]]; then
+              EXTRA_FLAGS+=(--prerelease)
+            fi
+            gh release create "${TAG}" "${ASSETS[@]}" \
+              --title "PaperTerm ${TAG}" \
+              --notes-file "${NOTES_FILE}" \
+              --target "${GITHUB_SHA}" \
+              "${EXTRA_FLAGS[@]}"
+          fi
+
+      - name: Clean up ephemeral signing credentials
+        if: always()
+        run: |
+          KEYCHAIN_PATH="${RUNNER_TEMP}/paperterm-signing.keychain-db"
+          if [[ -f "${KEYCHAIN_PATH}" ]]; then
+            security delete-keychain "${KEYCHAIN_PATH}" || true
+          fi
+          rm -f "${RUNNER_TEMP}/developer-id.p12" "${RUNNER_TEMP}/AuthKey.p8"

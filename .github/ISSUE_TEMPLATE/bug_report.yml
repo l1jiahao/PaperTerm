@@ -1,0 +1,96 @@
+name: Bug Report
+description: Report a crash, rendering glitch, bridge issue, or unexpected behavior in PaperTerm.
+title: "[Bug]: "
+labels: ["type: bug", "status: needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve **PaperTerm**!
+        For security vulnerabilities, please do **not** open a public issue — use [Private Vulnerability Reporting](https://github.com/l1jiahao/PaperTerm/security/advisories/new) instead.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: A concise summary of the bug and what you expected to happen instead.
+      placeholder: Opening a PDF via drag-and-drop on an empty window...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area
+      options:
+        - "PaperCore / MuPDF PDF Reader"
+        - "PaperLibrary / Local Search & Zotero Sync"
+        - "AgentBridge / Live Context & Deep Links"
+        - "TerminalKit / Ghostty Metal & PTY"
+        - "PiExtension / Reading Companion & MathJax"
+        - "PaperTermApp / macOS UI, Menus & Settings"
+        - "Packaging / DMG / CI / Release"
+        - "Other / Not sure"
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Exact steps to trigger the issue.
+      value: |
+        1. Launch PaperTerm
+        2. Open ...
+        3. Press / Click ...
+        4. Observe ...
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: PaperTerm Version or Commit
+      description: e.g. v0.1.0-preview, v0.1.0, or git commit SHA
+      placeholder: "v0.1.0"
+    validations:
+      required: true
+
+  - type: input
+    id: macos
+    attributes:
+      label: macOS Version & Hardware
+      description: e.g. macOS 26.2 on Apple M3 Pro (arm64)
+      placeholder: "macOS 26.x / Apple Silicon (arm64)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: agent
+    attributes:
+      label: Terminal Agent Used
+      options:
+        - "pi (@earendil-works/pi-coding-agent)"
+        - "Claude Code (claude)"
+        - "Codex (codex)"
+        - "Plain Shell (zsh/bash)"
+        - "Other"
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs, Screenshots, or Console Output
+      description: Paste any stderr logs, crash excerpts, or screenshots. Please redact API keys and personal paths.
+      render: shell
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-Submission Checklist
+      options:
+        - label: I searched existing issues to avoid duplicates.
+          required: true
+        - label: I redacted any personal paths, Zotero private data, or API keys from logs/screenshots.
+          required: true

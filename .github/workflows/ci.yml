@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Pinned runtime peer for deterministic extension RPC checks in CI.
+  PI_AGENT_VERSION: "1.7.0"
+
+jobs:
+  lint:
+    name: Swift Format & Script Syntax
+    # macos-26 provides Apple Silicon (arm64) + Xcode 26 / Swift 6.2.
+    # macOS 27+ Tahoe APIs (e.g. effectIsInteractive) are guarded by #if compiler(>=6.4);
+    # switch to macos-27 once GitHub-hosted macOS 27 runners are generally available.
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate shell script syntax
+        run: |
+          bash -n scripts/*.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -S warning scripts/*.sh
+          fi
+
+      - name: Validate plist and entitlements templates
+        run: |
+          for plist in Resources/Info.plist.template Resources/PaperTerm.release.entitlements; do
+            if [[ -f "$plist" ]]; then
+              plutil -lint "$plist"
+            fi
+          done
+
+      - name: Run Swift 6 strict format lint
+        run: ./scripts/lint.sh
+
+  build-test-verify:
+    name: Build, Test & Verify Extension (arm64)
+    # macos-26 ships Apple Silicon (arm64) with 3 vCPUs, 7 GB RAM, and 14 GB SSD.
+    # We cache .vendor/mupdf (~63 MB) and prune .vendor/{src,cache} (~600 MB) to stay
+    # comfortably within the 14 GB runner disk budget.
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache static MuPDF build (.vendor/mupdf)
+        id: cache-mupdf
+        uses: actions/cache@v4
+        with:
+          path: .vendor/mupdf
+          key: mupdf-${{ runner.arch }}-${{ hashFiles('scripts/build-mupdf.sh') }}
+
+      - name: Cache SwiftPM artifacts & checkouts
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build/artifacts
+            .build/checkouts
+          key: swiftpm-${{ runner.arch }}-${{ hashFiles('Package.resolved') }}
+          restore-keys: |
+            swiftpm-${{ runner.arch }}-
+
+      - name: Build MuPDF 1.28.7 static archive & prune build intermediates
+        run: |
+          ./scripts/build-mupdf.sh
+          rm -rf .vendor/src .vendor/cache
+          du -sh .vendor/mupdf
+
+      - name: Run Swift unit tests
+        run: ./scripts/test.sh
+
+      - name: Build and verify PaperTerm.app bundle
+        run: PAPER_TERM_BUNDLE_ONLY=1 ./scripts/run.sh
+
+      - name: Setup Node.js 22 for pi extension verification
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install pinned @earendil-works/pi-coding-agent
+        run: |
+          npm install -g "@earendil-works/pi-coding-agent@${PI_AGENT_VERSION}"
+          command -v pi
+          pi --version
+
+      - name: Verify pi extension, static guards & headless MuPDF rendering
+        run: ./scripts/verify-extension.sh
