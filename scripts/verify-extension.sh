@@ -323,14 +323,35 @@ else
 fi
 
 echo "[verify-extension] 6/6 Router CS suite, Schema v2/v1 CJK+symbol search, 600p outline coverage, delta dedup & math disk cache..."
-if command -v node >/dev/null 2>&1 && command -v sqlite3 >/dev/null 2>&1; then
+if command -v node >/dev/null 2>&1; then
   REGR_ERR="$(mktemp)"
   if ! node --input-type=module - "$ROOT_DIR" "$APP_BIN" 2>"$REGR_ERR" <<'NODE'
-import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { registerHooks } from "node:module";
+import { createRequire, registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+const _origEmitWarning = process.emitWarning;
+let DatabaseSync;
+process.emitWarning = (warning, ...args) => {
+    const text = typeof warning === "string" ? warning : warning?.message ?? "";
+    const kind = typeof args[0] === "string" ? args[0] : args[0]?.type ?? warning?.name ?? "";
+    if (kind === "ExperimentalWarning" && /SQLite/i.test(text)) return;
+    return _origEmitWarning.call(process, warning, ...args);
+};
+try {
+    DatabaseSync = createRequire(import.meta.url)("node:sqlite").DatabaseSync;
+} finally {
+    process.emitWarning = _origEmitWarning;
+}
+const execSQL = (dbPath, sql) => {
+    const db = new DatabaseSync(dbPath);
+    try {
+        db.exec(sql);
+    } finally {
+        db.close();
+    }
+};
 
 const [rootDir, appBin] = process.argv.slice(2);
 
@@ -498,7 +519,7 @@ try {
             ];
         }),
     ].join("\n");
-    execFileSync("sqlite3", [v2DbPath], { input: v2Sql, encoding: "utf8" });
+    execSQL(v2DbPath, v2Sql);
 
     const v1Sql = [
         "PRAGMA journal_mode=WAL;",
@@ -511,7 +532,7 @@ try {
             `INSERT INTO paper_pages_trigram VALUES ('book1', ${pg}, ${sqlLit(txt)});`,
         ]),
     ].join("\n");
-    execFileSync("sqlite3", [v1DbPath], { input: v1Sql, encoding: "utf8" });
+    execSQL(v1DbPath, v1Sql);
 
     process.env.PAPER_TERM_LIBRARY_DB = v2DbPath;
     process.env.PAPER_TERM_CONTEXT_FILE = ctxPath;
@@ -572,20 +593,24 @@ try {
              LIMIT 20;`,
         ],
     ];
-    for (const [label, ftsTable, explainSql] of planChecks) {
-        const planText = execFileSync("sqlite3", [v2DbPath, explainSql], { encoding: "utf8" });
-        const details = planText
-            .split(/\r?\n/)
-            .map((line) => line.replace(/^[\s|`-]+/, "").trim())
-            .filter((line) => line.length > 0 && line !== "QUERY PLAN");
-        assert(
-            details.length >= 2 &&
-                details[0].includes(`SCAN ${ftsTable} VIRTUAL TABLE INDEX`) &&
-                details[0].includes(":M") &&
-                details.some((d) => d.includes("USING INTEGER PRIMARY KEY (rowid=?)")) &&
-                !details.some((d) => d.includes("SCAN p ") || d.includes("SCAN pp ") || d.includes("SCAN paper_pages ") || d === "SCAN paper_pages" || d.includes("sqlite_autoindex_paper_pages")),
-            `EXPLAIN QUERY PLAN failed for ${label}: ${JSON.stringify(details)}`
-        );
+    const explainDb = new DatabaseSync(v2DbPath);
+    try {
+        for (const [label, ftsTable, explainSql] of planChecks) {
+            const rows = explainDb.prepare(explainSql).all();
+            const details = rows
+                .map((row) => String(row.detail ?? "").trim())
+                .filter((line) => line.length > 0 && line !== "QUERY PLAN");
+            assert(
+                details.length >= 2 &&
+                    details[0].includes(`SCAN ${ftsTable} VIRTUAL TABLE INDEX`) &&
+                    details[0].includes(":M") &&
+                    details.some((d) => d.includes("USING INTEGER PRIMARY KEY (rowid=?)")) &&
+                    !details.some((d) => d.includes("SCAN p ") || d.includes("SCAN pp ") || d.includes("SCAN paper_pages ") || d === "SCAN paper_pages" || d.includes("sqlite_autoindex_paper_pages")),
+                `EXPLAIN QUERY PLAN failed for ${label}: ${JSON.stringify(details)}`
+            );
+        }
+    } finally {
+        explainDb.close();
     }
 
     const hConv = extMod.searchPagesInSQLite("book1", "卷积", undefined, undefined, 5);
@@ -722,13 +747,9 @@ try {
     chmodSync(mockCli, 0o755);
     const prevAppBinEnv = process.env.PAPER_TERM_APP_BIN;
     try {
-        execFileSync(
-            "sqlite3",
-            [v2DbPath],
-            {
-                input: `INSERT INTO papers VALUES ('book_cli','localFile',NULL,NULL,${sqlLit(dummyPdf)},${sqlLit(dummyPdf)},'冷启动教材','[]','测试','2026','Book',NULL,'','[]','',NULL,602,1,0,1001);\nINSERT INTO paper_pages (paper_id, page_number, text) VALUES ('book_cli', 120, '[SQLite indexed p.120] 第5章 卷积操作定义');`,
-                encoding: "utf8",
-            }
+        execSQL(
+            v2DbPath,
+            `INSERT INTO papers VALUES ('book_cli','localFile',NULL,NULL,${sqlLit(dummyPdf)},${sqlLit(dummyPdf)},'冷启动教材','[]','测试','2026','Book',NULL,'','[]','',NULL,602,1,0,1001);\nINSERT INTO paper_pages (paper_id, page_number, text) VALUES ('book_cli', 120, '[SQLite indexed p.120] 第5章 卷积操作定义');`
         );
         process.env.PAPER_TERM_APP_BIN = mockCli;
         const prCli = await tools.get("paper_read_pages").execute("c2f", { paperId: "book_cli", startPage: 120, endPage: 122 });
@@ -930,7 +951,7 @@ NODE
   fi
   rm -f "$REGR_ERR"
 else
-  echo "  SKIP: node or sqlite3 unavailable."
+  echo "  SKIP: node unavailable."
 fi
 
 echo "[verify-extension] All checks passed."
