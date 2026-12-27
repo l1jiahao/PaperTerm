@@ -282,6 +282,78 @@ public struct ResolvedAgentLaunch: Sendable, Equatable {
 }
 
 public enum AgentLauncher {
+    private final class PiBinaryCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries:
+            [AgentRuntimePreference: (resolved: Bool, path: String?, cachedAt: TimeInterval, isPrewarming: Bool)] = [:]
+
+        func getIfFresh(preference: AgentRuntimePreference, now: TimeInterval) -> (hit: Bool, path: String?) {
+            lock.withLock {
+                guard let entry = entries[preference], entry.resolved else { return (false, nil) }
+                if let cachedPath = entry.path {
+                    if FileManager.default.isExecutableFile(atPath: cachedPath) {
+                        return (true, cachedPath)
+                    }
+                    entries[preference] = (false, nil, 0, false)
+                    return (false, nil)
+                }
+                // Re-probe missing `pi` after 10 seconds so installing pi mid-session is discovered automatically.
+                if now - entry.cachedAt < 10.0 {
+                    return (true, nil)
+                }
+                return (false, nil)
+            }
+        }
+
+        func store(_ path: String?, preference: AgentRuntimePreference, now: TimeInterval) {
+            lock.withLock {
+                entries[preference] = (true, path, now, false)
+            }
+        }
+
+        func claimPrewarm(preference: AgentRuntimePreference) -> Bool {
+            lock.withLock {
+                if let entry = entries[preference], entry.resolved || entry.isPrewarming {
+                    return false
+                }
+                entries[preference] = (false, nil, 0, true)
+                return true
+            }
+        }
+
+        func invalidate() {
+            lock.withLock {
+                entries.removeAll()
+            }
+        }
+    }
+
+    private static let piBinaryCache = PiBinaryCache()
+
+    /// Asynchronously pre-warms `pi` binary resolution off `@MainActor` so opening tabs never stalls.
+    public static func prewarmPiBinaryCache(preference: AgentRuntimePreference = .bundledPreferred) {
+        guard piBinaryCache.claimPrewarm(preference: preference) else { return }
+        DispatchQueue.global(qos: .utility).async {
+            let found = findPiBinary(preference: preference)
+            piBinaryCache.store(found, preference: preference, now: ProcessInfo.processInfo.systemUptime)
+        }
+    }
+
+    /// Returns cached `pi` binary path when fresh; avoids repeated nvm/PATH scans & blocking shell probes on `⌘T`.
+    public static func findPiBinaryCached(preference: AgentRuntimePreference = .bundledPreferred) -> String? {
+        let now = ProcessInfo.processInfo.systemUptime
+        let lookup = piBinaryCache.getIfFresh(preference: preference, now: now)
+        if lookup.hit {
+            return lookup.path
+        }
+        let found = findPiBinary(preference: preference)
+        piBinaryCache.store(found, preference: preference, now: ProcessInfo.processInfo.systemUptime)
+        return found
+    }
+
+    public static func invalidatePiBinaryCache() {
+        piBinaryCache.invalidate()
+    }
     public static func defaultLoginShell() -> String {
         if let shell = ProcessInfo.processInfo.environment["SHELL"], !shell.isEmpty,
             FileManager.default.isExecutableFile(atPath: shell)
@@ -454,18 +526,54 @@ public enum AgentLauncher {
         return nil
     }
 
+    /// Locates the self-contained bundled `pi` CLI inside `PaperTerm.app/Contents/Resources/Runtime/bin/pi`.
+    public static func findBundledPiBinary(
+        env: [String: String] = ProcessInfo.processInfo.environment,
+        bundle: Bundle = .main
+    ) -> String? {
+        if let explicit = env["PAPER_TERM_BUNDLED_PI_BIN"], !explicit.isEmpty,
+            FileManager.default.isExecutableFile(atPath: explicit)
+        {
+            return explicit
+        }
+
+        var candidates: [URL] = []
+        if let resURL = bundle.resourceURL {
+            candidates.append(resURL.appendingPathComponent("Runtime/bin/pi", isDirectory: false))
+        }
+        if let exeDir = bundle.executableURL?.deletingLastPathComponent() {
+            candidates.append(
+                exeDir.appendingPathComponent("../Resources/Runtime/bin/pi", isDirectory: false).standardizedFileURL
+            )
+        }
+
+        for url in candidates where FileManager.default.isExecutableFile(atPath: url.path) {
+            return url.path
+        }
+        return nil
+    }
+
     public static func findPiBinary(
+        preference: AgentRuntimePreference = .bundledPreferred,
         env: [String: String] = ProcessInfo.processInfo.environment,
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
         probeLoginShell: Bool = true,
         shellPath: String? = nil,
-        probeTimeoutSeconds: TimeInterval = 1.2
+        probeTimeoutSeconds: TimeInterval = 1.2,
+        bundle: Bundle = .main
     ) -> String? {
         if let explicit = env["PAPER_TERM_AGENT_BIN"], !explicit.isEmpty,
             FileManager.default.isExecutableFile(atPath: explicit)
         {
             return explicit
         }
+
+        if preference == .bundledPreferred,
+            let bundled = findBundledPiBinary(env: env, bundle: bundle)
+        {
+            return bundled
+        }
+
         let searchDirs = enrichedPath(basePath: env["PATH"], homeDirectory: homeDirectory)
             .split(separator: ":")
             .map(String.init)
@@ -487,12 +595,20 @@ public enum AgentLauncher {
                 }
                 return defaultLoginShell()
             }()
-            return probePiViaLoginInteractiveShell(
+            if let probed = probePiViaLoginInteractiveShell(
                 shell: resolvedShell,
                 env: env,
                 homeDirectory: homeDirectory,
                 timeoutSeconds: min(max(probeTimeoutSeconds, 0.1), 1.5)
-            )
+            ) {
+                return probed
+            }
+        }
+
+        if preference == .systemPreferred,
+            let bundled = findBundledPiBinary(env: env, bundle: bundle)
+        {
+            return bundled
         }
         return nil
     }
@@ -627,17 +743,41 @@ public enum AgentLauncher {
 
     /// Generates a non-fatal rc-sourcing prefix so `zsh -l -c` / `bash -l -c` inherits Node managers (nvm/fnm/volta)
     /// and exported API keys from `~/.zshrc` / `~/.bashrc` when PaperTerm is launched from Finder.
-    internal static func shellRCInitSnippet(for shell: String, terminalAppearance: TerminalAppearanceMode) -> String {
+    /// When `preservedEnvVarName` is provided (e.g., PaperTerm-managed `DEEPSEEK_API_KEY`), preserves the PTY-injected
+    /// value across `~/.zshrc` sourcing without ever embedding the secret into the shell command string.
+    internal static func shellRCInitSnippet(
+        for shell: String,
+        terminalAppearance: TerminalAppearanceMode,
+        preservedEnvVarName: String? = nil,
+        prependedPathDir: String? = nil
+    ) -> String {
         let shellName = URL(fileURLWithPath: shell).lastPathComponent.lowercased()
         let preserveColorFGBG = "export COLORFGBG=\(shellQuote(terminalAppearance.colorFGBG))"
+        let saveManagedKey: String
+        let restoreManagedKey: String
+        if let keyVar = preservedEnvVarName, !keyVar.isEmpty {
+            saveManagedKey = "__PT_SAVED_KEY=\"${\(keyVar):-}\"; "
+            restoreManagedKey =
+                "; if [ -n \"$__PT_SAVED_KEY\" ]; then export \(keyVar)=\"$__PT_SAVED_KEY\"; fi; unset __PT_SAVED_KEY"
+        } else {
+            saveManagedKey = ""
+            restoreManagedKey = ""
+        }
+        let prependPathClause: String
+        if let dir = prependedPathDir, !dir.isEmpty {
+            prependPathClause = "; export PATH=\(shellQuote(dir)):\"$PATH\""
+        } else {
+            prependPathClause = ""
+        }
+
         switch shellName {
         case "zsh":
             return """
-                if [ -r "${ZDOTDIR:-$HOME}/.zshrc" ]; then source "${ZDOTDIR:-$HOME}/.zshrc" </dev/null >/dev/null 2>&1 || true; fi; setopt NO_ERR_EXIT 2>/dev/null || true; set +e 2>/dev/null || true; \(preserveColorFGBG)
+                \(saveManagedKey)if [ -r "${ZDOTDIR:-$HOME}/.zshrc" ]; then source "${ZDOTDIR:-$HOME}/.zshrc" </dev/null >/dev/null 2>&1 || true; fi; setopt NO_ERR_EXIT 2>/dev/null || true; set +e 2>/dev/null || true; \(preserveColorFGBG)\(restoreManagedKey)\(prependPathClause)
                 """
         case "bash":
             return """
-                if [ -r "$HOME/.bashrc" ]; then source "$HOME/.bashrc" </dev/null >/dev/null 2>&1 || true; fi; set +e 2>/dev/null || true; \(preserveColorFGBG)
+                \(saveManagedKey)if [ -r "$HOME/.bashrc" ]; then source "$HOME/.bashrc" </dev/null >/dev/null 2>&1 || true; fi; set +e 2>/dev/null || true; \(preserveColorFGBG)\(restoreManagedKey)\(prependPathClause)
                 """
         default:
             return ""
@@ -655,6 +795,7 @@ public enum AgentLauncher {
         terminalAppearance: TerminalAppearanceMode = .light,
         languageMode: AppLanguageMode = .system,
         agentModeFileURL: URL = defaultAgentModeFileURL(),
+        launchProfile: AgentLaunchProfile? = nil,
         piBinaryPath: String? = findPiBinary()
     ) -> ResolvedAgentLaunch {
         // Always prefer an explicit workspace over Zotero's internal storage folder so `pi` never writes into Zotero sync dirs.
@@ -666,7 +807,17 @@ public enum AgentLauncher {
             libraryDatabasePath: libraryDatabasePath,
             appExecutablePath: findAppExecutablePath()
         )
-        env["PATH"] = enrichedPath()
+        var resolvedPath = enrichedPath()
+        let bundledDir = piBinaryPath.map { URL(fileURLWithPath: $0).deletingLastPathComponent().path }
+        let isUsingBundledNodeDir: Bool = {
+            guard let bundledDir else { return false }
+            return FileManager.default.isExecutableFile(atPath: "\(bundledDir)/node")
+                && bundledDir.contains("/Runtime/bin")
+        }()
+        if isUsingBundledNodeDir, let bundledDir {
+            resolvedPath = "\(bundledDir):\(resolvedPath)"
+        }
+        env["PATH"] = resolvedPath
         env["TERM"] = "xterm-ghostty"
         env["COLORTERM"] = "truecolor"
         env["COLORFGBG"] = terminalAppearance.colorFGBG
@@ -675,6 +826,18 @@ public enum AgentLauncher {
         env["PI_IMAGE_PROTOCOL"] = "kitty"
         env["PAPER_TERM_MATH_RENDER"] = "image"
         env["PAPER_TERM_AGENT_MODE_FILE"] = agentModeFileURL.path
+
+        var managedAgentDirPath: String?
+        var managedKeyEnvVar: String?
+        if let profile = launchProfile, profile.credentialMode == .paperTermManaged {
+            let agentDir = profile.managedAgentDir ?? ManagedPiConfigWriter.defaultAgentDirectory()
+            managedAgentDirPath = agentDir.path
+            env["PI_CODING_AGENT_DIR"] = agentDir.path
+            if let key = profile.apiKey, !key.isEmpty {
+                env[profile.provider.envVarName] = key
+                managedKeyEnvVar = profile.provider.envVarName
+            }
+        }
 
         let shell = defaultLoginShell()
 
@@ -694,6 +857,10 @@ public enum AgentLauncher {
         case .piAgent:
             if let piPath = piBinaryPath {
                 var piArgs: [String] = [shellQuote(piPath), "--use-theme", terminalAppearance.piThemeName]
+                if let managedAgentDirPath, !managedAgentDirPath.isEmpty {
+                    piArgs.append("--agent-dir")
+                    piArgs.append(shellQuote(managedAgentDirPath))
+                }
                 if let thinkingLevel = readingMode.thinkingCLIArg {
                     piArgs.append("--thinking")
                     piArgs.append(thinkingLevel)
@@ -703,14 +870,32 @@ public enum AgentLauncher {
                     piArgs.append(shellQuote(extensionPath))
                 }
                 let piCmd = piArgs.joined(separator: " ")
-                let rcPrefix = shellRCInitSnippet(for: shell, terminalAppearance: terminalAppearance)
+                let rcPrefix = shellRCInitSnippet(
+                    for: shell,
+                    terminalAppearance: terminalAppearance,
+                    preservedEnvVarName: managedKeyEnvVar,
+                    prependedPathDir: isUsingBundledNodeDir ? bundledDir : nil
+                )
                 let rcClause = rcPrefix.isEmpty ? "" : "\(rcPrefix); "
+                let missingKeyBanner: String
+                if let profile = launchProfile,
+                    profile.credentialMode == .paperTermManaged,
+                    (profile.apiKey == nil || profile.apiKey?.isEmpty == true)
+                {
+                    let tip =
+                        isChinese
+                        ? "[PaperTerm] 尚未配置 \(profile.provider.shortName()) API Key — 按 ⌘, 打开「设置 → AI 与密钥」填写即可开始提问。"
+                        : "[PaperTerm] No \(profile.provider.shortName()) API Key configured yet — open Settings (⌘,) → AI & API Key to get started."
+                    missingKeyBanner = "printf '\\033[33m%s\\033[0m\\n\\n' \(shellQuote(tip)); "
+                } else {
+                    missingKeyBanner = ""
+                }
                 let exitMsg =
                     isChinese
                     ? "[PaperTerm] pi 已退出 ($EXIT_CODE)，正在启动交互式 Shell..."
                     : "[PaperTerm] pi exited ($EXIT_CODE). Starting interactive shell..."
                 let launchScript = """
-                    \(rcClause)\(piCmd); EXIT_CODE=$?; echo ""; echo "\(exitMsg)"; exec \(shellQuote(shell)) -l
+                    \(rcClause)\(missingKeyBanner)\(piCmd); EXIT_CODE=$?; echo ""; echo "\(exitMsg)"; exec \(shellQuote(shell)) -l
                     """
                 return ResolvedAgentLaunch(
                     kind: .piAgent,

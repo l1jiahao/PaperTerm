@@ -20,7 +20,8 @@ PaperTerm is a native macOS split-pane research reader built with Swift 6, AppKi
 ## Key Features
 
 - **Native MuPDF PDF Reader (Left Pane):** Tiled, non-blocking rendering backed by MuPDF 1.28.7, macOS Tahoe Liquid Glass unified `52pt` top rail, smooth continuous scrolling, Smart & Split-Button pointer modes, outline sidebar, in-paper search, dark paper mode, drag-and-drop PDF opening, and `paper://page/<n>` deep links.
-- **Ghostty Metal Terminal (Right Pane):** GPU-accelerated `libghostty` surface with matched **Light & Dark themes** (synchronized live across terminal chrome, `pi` TUI, and rendered formulas), multi-tab `pi` + shell sessions, synchronized output, and **Kitty Graphics Protocol (`U=1`)** for crisp Retina LaTeX equation rendering via bundled offline MathJax + MuPDF SVG rasterization.
+- **Ghostty Metal Terminal (Right Pane):** GPU-accelerated `libghostty` surface with bundled **LXGW WenKai Mono** (SIL OFL 1.1) typography, matched **Light & Dark themes** (synchronized live across terminal chrome, `pi` TUI, and rendered formulas), multi-tab `pi` + shell sessions, synchronized output, and **Kitty Graphics Protocol (`U=1`)** for crisp Retina LaTeX equation rendering via bundled offline MathJax + MuPDF SVG rasterization.
+- **Self-Contained Out-of-the-Box Distribution:** Release `.dmg` bundles a standalone portable **Node.js 22 + `pi` CLI** runtime and **LXGW WenKai Mono** fonts inside `PaperTerm.app`, plus a 3-step first-launch Setup Assistant (defaulting to **DeepSeek**, with optional OpenAI / Anthropic / Gemini / OpenRouter or existing `~/.pi` reuse). No Homebrew, Node.js, or Zotero installation required.
 - **Live Context Bridge & Visual Region Capture:** Automatically writes an atomic JSON context snapshot (`PAPER_TERM_CONTEXT_FILE`) containing the active PDF path, current page, section breadcrumb, ToC preview, selected text with surrounding context window, and visual formula/figure crops captured via `Right-drag`, `⌥-drag`, `⌃-drag`, or `⌘⇧S` and attached directly as multimodal PNGs.
 - **Local SQLite FTS5, CJK Trigram, Outline & Reading Memory:** Per-device SQLite3 (`WAL`) library at `~/Library/Application Support/PaperTerm/library.sqlite` featuring `unicode61` FTS5 + CJK/symbol trigram substring search, hierarchical outline trees (with heuristic fallback for bookmark-free PDFs), priority-first background indexing for long books, and persistent per-paper glossary/notes memory.
 - **Optional Zotero Integration:** Zero-mutation read-only sync from `~/Zotero/zotero.sqlite` (configurable in Settings) with Zotero 7 Local API (`localhost:23119`) fallback and canonical symlink storage resolution. PaperTerm works completely standalone without Zotero.
@@ -75,20 +76,15 @@ PAPER_TERM_BUNDLE_ONLY=1 ./scripts/run.sh
 
 ## Quickstart
 
-### 1. Using PaperTerm with `pi` (Built-In Reading Companion)
+### 1. First-Launch Setup Assistant (Built-In `pi` + DeepSeek Default)
 
-Install the [`pi` coding agent](https://github.com/earendil-works/pi) globally via npm (Node.js 22+):
+Release builds of **PaperTerm** already bundle a self-contained **Node.js + `pi`** runtime and **LXGW WenKai Mono** terminal fonts inside `PaperTerm.app` — no separate `npm install` required.
 
-```bash
-npm install -g @earendil-works/pi-coding-agent
-```
-
-Configure your model provider key in your shell profile (`~/.zshrc`) or `pi` settings (e.g., `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY`). When you launch **PaperTerm**, the right pane automatically boots `pi` inside a clean workspace (`~/Library/Application Support/PaperTerm/workspace`) with the bundled reading companion extension loaded.
-
-1. Open any PDF by dragging it onto the left pane, pressing **`⌘O`**, or browsing your optional Zotero library via **`⌘P`**.
-2. Highlight text (left-drag) or crop a formula/figure (`Right-drag`, `⌥-drag`, `⌃-drag`, or **`⌘⇧S`**).
-3. Press **`⌘⇧A`** (or type directly in the right pane) to ask questions grounded in the exact page, section, selection, or figure crop.
-4. Use reading-companion slash commands inside `pi`:
+1. On first launch, the **Setup Assistant** lets you choose your language and Light/Dark terminal theme, enter your **DeepSeek API Key** (with 0-token live verification, defaulting to `deepseek-flash` with vision + reasoning; or switch to OpenAI / Anthropic / Gemini / OpenRouter / reuse an existing global `~/.pi` setup), and optionally connect Zotero or import a local folder of PDFs.
+2. Open any PDF by dragging it onto the left pane, pressing **`⌘O`**, or searching your local & Zotero library via **`⌘P`**.
+3. Highlight text (left-drag) or crop a formula/figure (`Right-drag`, `⌥-drag`, `⌃-drag`, or **`⌘⇧S`**).
+4. Press **`⌘⇧A`** (or type directly in the right pane) to ask questions grounded in the exact page, section, selection, or figure crop.
+5. Use reading-companion slash commands inside `pi`:
    - `/auto`, `/fast`, `/lite`, `/deep`, `/max` — switch session reasoning/speed mode
    - `/math` — derive or explain equations with inline Retina Kitty Graphics LaTeX
    - `/trace` — trace symbol definitions and cross-references across the paper

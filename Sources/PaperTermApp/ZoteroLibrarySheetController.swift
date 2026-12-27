@@ -5,15 +5,20 @@ import PaperLibrary
 @MainActor
 public final class ZoteroLibrarySheetController: NSViewController {
     public var onSelectPaper: ((LibraryPaper, Int?) -> Void)?
+    public var onDidDismiss: (() -> Void)?
 
     private let store: PaperLibraryStore
     private let zoteroSource: any PaperLibrarySource
     private let preferences: AppPreferences
     private var results: [LibrarySearchResult] = []
     private var syncTask: Task<Void, Never>?
+    private var searchTask: Task<Void, Never>?
+    private var statusTask: Task<Void, Never>?
+    private static let cellIdentifier = NSUserInterfaceItemIdentifier("ZoteroPaperCell")
 
     private let glassBackdrop = LiquidGlassView(style: .regular, cornerRadius: 18, tone: .adaptive)
     private let searchField = NSTextField()
+    private var importFolderButton: GlassSymbolButton!
     private var syncButton: GlassSymbolButton!
     private var closeButton: GlassSymbolButton!
     private let statusLabel = NSTextField(labelWithString: "")
@@ -22,6 +27,7 @@ public final class ZoteroLibrarySheetController: NSViewController {
     private let emptyHintStack = NSStackView()
     private let emptyTitleLabel = NSTextField(labelWithString: "")
     private let emptySubtitleLabel = NSTextField(labelWithString: "")
+    private var importTask: Task<Void, Never>?
 
     private var isChinese: Bool {
         preferences.languageMode.resolvedIsChinese
@@ -59,6 +65,14 @@ public final class ZoteroLibrarySheetController: NSViewController {
         view.window?.makeFirstResponder(searchField)
     }
 
+    override public func viewDidDisappear() {
+        super.viewDidDisappear()
+        searchTask?.cancel()
+        statusTask?.cancel()
+        importTask?.cancel()
+        onDidDismiss?()
+    }
+
     private func setupUI() {
         let zh = isChinese
         view.addSubview(glassBackdrop)
@@ -79,8 +93,8 @@ public final class ZoteroLibrarySheetController: NSViewController {
 
         searchField.translatesAutoresizingMaskIntoConstraints = false
         searchField.placeholderString = L10n.t(
-            "Search Zotero papers, authors, tags, or indexed text…",
-            zh: "搜索 Zotero 论文、作者、标签或全文索引…",
+            "Search local & Zotero papers, authors, tags, or indexed text…",
+            zh: "搜索本地与 Zotero 论文、作者、标签或全文索引…",
             isChinese: zh
         )
         searchField.isBordered = false
@@ -89,9 +103,21 @@ public final class ZoteroLibrarySheetController: NSViewController {
         searchField.font = .systemFont(ofSize: 15, weight: .regular)
         searchField.delegate = self
 
+        importFolderButton = GlassSymbolButton(
+            symbolName: "folder.badge.plus",
+            title: L10n.t("Import Folder", zh: "导入文件夹", isChinese: zh),
+            tooltip: L10n.t(
+                "Import a local folder of PDFs into your searchable library",
+                zh: "扫描本地文件夹中的 PDF 加入可检索文献库",
+                isChinese: zh
+            ),
+            tone: .adaptive,
+            target: self,
+            action: #selector(handleImportFolder)
+        )
         syncButton = GlassSymbolButton(
             symbolName: "arrow.clockwise",
-            title: L10n.t("Sync", zh: "同步", isChinese: zh),
+            title: L10n.t("Sync Zotero", zh: "同步 Zotero", isChinese: zh),
             tooltip: L10n.t("Sync Zotero Library (⌘R)", zh: "同步 Zotero 文献库 (⌘R)", isChinese: zh),
             tone: .adaptive,
             target: self,
@@ -175,6 +201,7 @@ public final class ZoteroLibrarySheetController: NSViewController {
         let container = glassBackdrop.bodyView
         container.addSubview(searchIcon)
         container.addSubview(searchField)
+        container.addSubview(importFolderButton)
         container.addSubview(syncButton)
         container.addSubview(closeButton)
         container.addSubview(topDivider)
@@ -190,7 +217,10 @@ public final class ZoteroLibrarySheetController: NSViewController {
 
             searchField.leadingAnchor.constraint(equalTo: searchIcon.trailingAnchor, constant: 10),
             searchField.centerYAnchor.constraint(equalTo: searchIcon.centerYAnchor),
-            searchField.trailingAnchor.constraint(equalTo: syncButton.leadingAnchor, constant: -10),
+            searchField.trailingAnchor.constraint(equalTo: importFolderButton.leadingAnchor, constant: -8),
+
+            importFolderButton.centerYAnchor.constraint(equalTo: searchIcon.centerYAnchor),
+            importFolderButton.trailingAnchor.constraint(equalTo: syncButton.leadingAnchor, constant: -6),
 
             syncButton.centerYAnchor.constraint(equalTo: searchIcon.centerYAnchor),
             syncButton.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -6),
@@ -226,8 +256,24 @@ public final class ZoteroLibrarySheetController: NSViewController {
         ])
     }
 
-    private func reloadResults(query: String) {
-        results = (try? store.searchPapers(query: query, limit: 80)) ?? []
+    private func reloadResults(query: String, debounce: Bool = false) {
+        searchTask?.cancel()
+        let store = self.store
+        searchTask = Task { [weak self] in
+            if debounce {
+                try? await Task.sleep(for: .milliseconds(70))
+                guard !Task.isCancelled else { return }
+            }
+            let fetched = await Task.detached(priority: .userInitiated) {
+                (try? store.searchPapers(query: query, limit: 80)) ?? []
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.applySearchResults(fetched, query: query)
+        }
+    }
+
+    private func applySearchResults(_ fetched: [LibrarySearchResult], query: String) {
+        results = fetched
         tableView.reloadData()
         if !results.isEmpty {
             tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
@@ -236,13 +282,13 @@ public final class ZoteroLibrarySheetController: NSViewController {
             let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
                 emptyTitleLabel.stringValue = L10n.t(
-                    "No indexed papers yet",
-                    zh: "暂无已索引文献",
+                    "Your library is empty",
+                    zh: "文献库暂无文献",
                     isChinese: isChinese
                 )
                 emptySubtitleLabel.stringValue = L10n.t(
-                    "Zotero integration is optional. Click Sync if you use Zotero (or configure your Zotero data folder in Settings ⌘,), or press ⌘O to open any local PDF directly.",
-                    zh: "Zotero 集成为可选项。若您使用 Zotero，请点击「同步」或在设置 (⌘,) 指定 Zotero 数据目录；也可直接按 ⌘O 打开任意本地 PDF。",
+                    "Press ⌘O to open any local PDF, click “Import Folder” to index a folder of PDFs, or click “Sync Zotero” if you use Zotero (optional).",
+                    zh: "按 ⌘O 打开任意本地 PDF、点击「导入文件夹」批量扫描本地论文，或点击「同步 Zotero」连接 Zotero 文献库（可选）。",
                     isChinese: isChinese
                 )
             } else {
@@ -262,18 +308,24 @@ public final class ZoteroLibrarySheetController: NSViewController {
     }
 
     private func refreshStatusLabel(customMessage: String? = nil) {
+        statusTask?.cancel()
         if let customMessage {
             statusLabel.stringValue = customMessage
             statusLabel.toolTip = customMessage
             return
         }
-        if let stats = try? store.stats() {
+        let store = self.store
+        statusTask = Task { [weak self] in
+            let stats = await Task.detached(priority: .utility) {
+                try? store.stats()
+            }.value
+            guard !Task.isCancelled, let self, let stats else { return }
             var parts: [String] = []
             parts.append(
                 L10n.t(
                     "\(stats.paperCount) papers",
                     zh: "\(stats.paperCount) 篇文献",
-                    isChinese: isChinese
+                    isChinese: self.isChinese
                 )
             )
             if stats.indexedPaperCount > 0 {
@@ -281,26 +333,26 @@ public final class ZoteroLibrarySheetController: NSViewController {
                     L10n.t(
                         "\(stats.indexedPaperCount) indexed (\(stats.indexedPageCount)p)",
                         zh: "已索引 \(stats.indexedPaperCount) 篇（\(stats.indexedPageCount) 页）",
-                        isChinese: isChinese
+                        isChinese: self.isChinese
                     )
                 )
             }
             if let lastSync = stats.lastZoteroSyncAt {
                 let fmt = RelativeDateTimeFormatter()
-                fmt.locale = Locale(identifier: isChinese ? "zh_CN" : "en_US")
+                fmt.locale = Locale(identifier: self.isChinese ? "zh_CN" : "en_US")
                 fmt.unitsStyle = .short
                 let relative = fmt.localizedString(for: lastSync, relativeTo: Date())
                 parts.append(
                     L10n.t(
                         "synced \(relative)",
                         zh: "同步于 \(relative)",
-                        isChinese: isChinese
+                        isChinese: self.isChinese
                     )
                 )
             }
             let message = parts.joined(separator: " · ")
-            statusLabel.stringValue = message
-            statusLabel.toolTip = message
+            self.statusLabel.stringValue = message
+            self.statusLabel.toolTip = message
         }
     }
 
@@ -310,6 +362,65 @@ public final class ZoteroLibrarySheetController: NSViewController {
         let selected = results[row]
         dismiss(self)
         onSelectPaper?(selected.paper, selected.matchedPage)
+    }
+
+    @objc private func handleImportFolder() {
+        let panel = NSOpenPanel()
+        panel.title = L10n.t("Choose Local PDF Folder", zh: "选择本地 PDF 文件夹", isChinese: isChinese)
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents")
+
+        let handlePicked: @MainActor (URL) -> Void = { [weak self] folderURL in
+            guard let self else { return }
+            self.importTask?.cancel()
+            self.importFolderButton.isEnabled = false
+            self.refreshStatusLabel(
+                customMessage: L10n.t(
+                    "Scanning folder for PDFs…",
+                    zh: "正在扫描文件夹中的 PDF…",
+                    isChinese: self.isChinese
+                )
+            )
+            let store = self.store
+            self.importTask = Task { [weak self] in
+                let summary = await Task.detached(priority: .userInitiated) {
+                    try? PaperPageIndexer.importLocalFolder(at: folderURL, into: store)
+                }.value
+                guard !Task.isCancelled, let self else { return }
+                self.importFolderButton.isEnabled = true
+                self.reloadResults(query: self.searchField.stringValue)
+                if let summary {
+                    self.refreshStatusLabel(
+                        customMessage: L10n.t(
+                            "Imported \(summary.newlyAddedCount) new PDFs (\(summary.scannedPDFCount) found).",
+                            zh: "已导入 \(summary.newlyAddedCount) 篇新 PDF（共发现 \(summary.scannedPDFCount) 篇）。",
+                            isChinese: self.isChinese
+                        )
+                    )
+                } else {
+                    self.refreshStatusLabel(
+                        customMessage: L10n.t(
+                            "Could not scan selected folder.",
+                            zh: "无法扫描所选文件夹。",
+                            isChinese: self.isChinese
+                        )
+                    )
+                }
+            }
+        }
+
+        if let window = view.window {
+            panel.beginSheetModal(for: window) { response in
+                guard response == .OK, let url = panel.url else { return }
+                Task { @MainActor in
+                    handlePicked(url)
+                }
+            }
+        } else if panel.runModal() == .OK, let url = panel.url {
+            handlePicked(url)
+        }
     }
 
     @objc private func handleSync() {
@@ -357,7 +468,7 @@ public final class ZoteroLibrarySheetController: NSViewController {
 extension ZoteroLibrarySheetController: NSTextFieldDelegate {
     public func controlTextDidChange(_ obj: Notification) {
         guard let field = obj.object as? NSTextField, field === searchField else { return }
-        reloadResults(query: field.stringValue)
+        reloadResults(query: field.stringValue, debounce: true)
     }
 
     public func control(_ control: NSControl, textView _: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
@@ -391,17 +502,22 @@ extension ZoteroLibrarySheetController: NSTableViewDataSource, NSTableViewDelega
         results.count
     }
 
-    public func tableView(_: NSTableView, viewFor _: NSTableColumn?, row: Int) -> NSView? {
+    public func tableView(_ tableView: NSTableView, viewFor _: NSTableColumn?, row: Int) -> NSView? {
         let entry = results[row]
         let paper = entry.paper
 
-        let cell = NSView()
-        let titleLabel = NSTextField(labelWithString: paper.title)
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.font = .systemFont(ofSize: 13, weight: .medium)
-        titleLabel.lineBreakMode = .byTruncatingTail
+        let cell: ZoteroPaperCellView
+        if let reused = tableView.makeView(withIdentifier: Self.cellIdentifier, owner: self) as? ZoteroPaperCellView {
+            cell = reused
+        } else {
+            cell = ZoteroPaperCellView()
+            cell.identifier = Self.cellIdentifier
+        }
 
         var subParts: [String] = []
+        if paper.sourceKind == .localFile {
+            subParts.append(L10n.t("Local PDF", zh: "本地 PDF", isChinese: isChinese))
+        }
         if !paper.authors.isEmpty {
             subParts.append(paper.authors.prefix(3).joined(separator: ", "))
         }
@@ -419,24 +535,48 @@ extension ZoteroLibrarySheetController: NSTableViewDataSource, NSTableViewDelega
             )
         }
 
-        let subtitleLabel = NSTextField(labelWithString: subParts.joined(separator: " · "))
+        cell.configure(title: paper.title, subtitle: subParts.joined(separator: " · "))
+        return cell
+    }
+}
+
+@MainActor
+private final class ZoteroPaperCellView: NSView {
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let subtitleLabel = NSTextField(labelWithString: "")
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        titleLabel.lineBreakMode = .byTruncatingTail
+
         subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
         subtitleLabel.font = .systemFont(ofSize: 11)
         subtitleLabel.textColor = .secondaryLabelColor
         subtitleLabel.lineBreakMode = .byTruncatingTail
 
-        cell.addSubview(titleLabel)
-        cell.addSubview(subtitleLabel)
+        addSubview(titleLabel)
+        addSubview(subtitleLabel)
 
         NSLayoutConstraint.activate([
-            titleLabel.topAnchor.constraint(equalTo: cell.topAnchor, constant: 8),
-            titleLabel.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 10),
-            titleLabel.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -10),
+            titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+            titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
 
             subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 3),
-            subtitleLabel.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 10),
-            subtitleLabel.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -10),
+            subtitleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            subtitleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
         ])
-        return cell
+    }
+
+    @available(*, unavailable)
+    required init?(coder _: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(title: String, subtitle: String) {
+        titleLabel.stringValue = title
+        subtitleLabel.stringValue = subtitle
     }
 }

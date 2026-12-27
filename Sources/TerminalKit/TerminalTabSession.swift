@@ -3,12 +3,57 @@ import AppKit
 import Foundation
 import GhosttyTerminal
 
+/// Ghostty Metal view subclass that safely routes plain `⌘C` / `copy:` to a companion PDF selection
+/// whenever the terminal itself has no active selection, without interfering with terminal selection copy
+/// or Control chords (`^C`).
+@MainActor
+public final class PaperTerminalView: AppTerminalView {
+    /// Invoked on plain `⌘C` or Edit -> Copy when the terminal surface itself has no active selection.
+    /// Return `true` when the companion pane handled the copy.
+    public var onFallbackCopyWhenNoSelection: (() -> Bool)?
+
+    public var hasTerminalSelection: Bool {
+        selectionMenuPoint(at: .zero) != nil
+    }
+
+    override public func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.type == .keyDown, window?.firstResponder === self {
+            if TerminalAppShortcutPolicy.shouldDeferToMainMenu(
+                charactersIgnoringModifiers: event.charactersIgnoringModifiers,
+                modifierFlags: event.modifierFlags
+            ) {
+                return false
+            }
+            if TerminalCopyActionPolicy.isPlainCommandC(
+                charactersIgnoringModifiers: event.charactersIgnoringModifiers,
+                modifierFlags: event.modifierFlags
+            ),
+                !hasTerminalSelection,
+                onFallbackCopyWhenNoSelection?() == true
+            {
+                return true
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    @IBAction override public func copy(_ sender: Any?) {
+        if copySelectedTextToPasteboard() {
+            return
+        }
+        if onFallbackCopyWhenNoSelection?() == true {
+            return
+        }
+        super.copy(sender)
+    }
+}
+
 @MainActor
 public final class TerminalTabSession: NSObject {
     public let id = UUID()
     public let kind: TerminalSessionKind
     public let isAgentBacked: Bool
-    public let terminalView: AppTerminalView
+    public let terminalView: PaperTerminalView
     public private(set) var tracker: AgentSessionTracker
     public private(set) var workingDirectory: String
     public private(set) var isClosed: Bool = false
@@ -16,8 +61,20 @@ public final class TerminalTabSession: NSObject {
     public var onStateChanged: ((TerminalTabSession) -> Void)?
     public var onRequestClose: ((TerminalTabSession) -> Void)?
     public var onRequestJumpToPage: ((Int) -> Void)?
+    public var onFallbackCopyWhenNoSelection: (() -> Bool)? {
+        didSet {
+            terminalView.onFallbackCopyWhenNoSelection = onFallbackCopyWhenNoSelection
+        }
+    }
+
+    private struct VisualState: Equatable {
+        let title: String
+        let status: AgentStatus
+        let hasUnreadAttention: Bool
+    }
 
     private var lastReportedTitle: String
+    private var lastNotifiedVisualState: VisualState
 
     public init(
         launch: ResolvedAgentLaunch,
@@ -27,8 +84,14 @@ public final class TerminalTabSession: NSObject {
         self.isAgentBacked = launch.isAgentBacked
         self.workingDirectory = launch.workingDirectory
         self.lastReportedTitle = launch.title
-        self.tracker = AgentSessionTracker(title: launch.title, status: .idle)
-        self.terminalView = AppTerminalView(frame: NSRect(x: 0, y: 0, width: 640, height: 480))
+        let initialTracker = AgentSessionTracker(title: launch.title, status: .idle)
+        self.tracker = initialTracker
+        self.lastNotifiedVisualState = VisualState(
+            title: launch.title,
+            status: initialTracker.status,
+            hasUnreadAttention: initialTracker.hasUnreadAttention
+        )
+        self.terminalView = PaperTerminalView(frame: NSRect(x: 0, y: 0, width: 640, height: 480))
         super.init()
 
         terminalView.translatesAutoresizingMaskIntoConstraints = false
@@ -45,18 +108,29 @@ public final class TerminalTabSession: NSObject {
         return title
     }
 
+    private func notifyStateChangedIfNeeded() {
+        let current = VisualState(
+            title: displayTitle,
+            status: tracker.status,
+            hasUnreadAttention: tracker.hasUnreadAttention
+        )
+        guard current != lastNotifiedVisualState else { return }
+        lastNotifiedVisualState = current
+        onStateChanged?(self)
+    }
+
     public func setVisible(_ visible: Bool) {
         terminalView.setSurfaceVisible(visible)
         if visible {
             tracker.markRead()
-            onStateChanged?(self)
+            notifyStateChangedIfNeeded()
         }
     }
 
     @discardableResult
     public func focus() -> Bool {
         tracker.markRead()
-        onStateChanged?(self)
+        notifyStateChangedIfNeeded()
         return terminalView.acquireProgrammaticFocus()
     }
 
@@ -67,10 +141,10 @@ public final class TerminalTabSession: NSObject {
         if pasted && submit {
             _ = terminalView.sendKey(TerminalKeyPress(.enter))
             tracker.apply(.userInputSent)
-            onStateChanged?(self)
+            notifyStateChangedIfNeeded()
         } else if pasted {
             tracker.markRead()
-            onStateChanged?(self)
+            notifyStateChangedIfNeeded()
         }
         return pasted
     }
@@ -98,7 +172,7 @@ extension TerminalTabSession:
 {
     public func terminalDidChangeTitle(_ title: String) {
         tracker.apply(.titleChanged(title))
-        onStateChanged?(self)
+        notifyStateChangedIfNeeded()
     }
 
     public func terminalDidReportProgress(state: TerminalProgressState, percent: Int?) {
@@ -116,12 +190,12 @@ extension TerminalTabSession:
             payload = "4;\(percent ?? 0)"
         }
         tracker.apply(.oscProgress(rawPayload: payload))
-        onStateChanged?(self)
+        notifyStateChangedIfNeeded()
     }
 
     public func terminalDidRequestDesktopNotification(title: String, body: String) {
         tracker.apply(.notification(title: title, body: body))
-        onStateChanged?(self)
+        notifyStateChangedIfNeeded()
     }
 
     public func terminalDidFinishCommand(exitCode: Int?, durationNanos _: UInt64) {
@@ -130,7 +204,7 @@ extension TerminalTabSession:
         } else {
             tracker.apply(.oscProgramStatus(rawPayload: "idle"))
         }
-        onStateChanged?(self)
+        notifyStateChangedIfNeeded()
     }
 
     public func terminalDidChangeWorkingDirectory(_ path: String) {
@@ -140,13 +214,13 @@ extension TerminalTabSession:
     public func terminalDidChangeFocus(_ focused: Bool) {
         if focused && tracker.hasUnreadAttention {
             tracker.markRead()
-            onStateChanged?(self)
+            notifyStateChangedIfNeeded()
         }
     }
 
     public func terminalDidClose(processAlive _: Bool) {
         tracker.apply(.processExited(0))
-        onStateChanged?(self)
+        notifyStateChangedIfNeeded()
         onRequestClose?(self)
     }
 

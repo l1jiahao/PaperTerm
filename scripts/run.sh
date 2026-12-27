@@ -49,6 +49,20 @@ if [[ -d "${ROOT_DIR}/Resources/PiExtension" ]]; then
   cp -R "${ROOT_DIR}/Resources/PiExtension" "${RESOURCES_DIR}/"
 fi
 
+# Bundle LXGW WenKai Mono fonts into Contents/Resources/Fonts/ (registered via ATSApplicationFontsPath).
+if [[ "${PAPER_TERM_SKIP_BUNDLED_FONTS:-0}" != "1" ]]; then
+  "${ROOT_DIR}/scripts/bundle-fonts.sh"
+  mkdir -p "${RESOURCES_DIR}/Fonts"
+  cp "${ROOT_DIR}/.vendor/fonts/"*.ttf "${RESOURCES_DIR}/Fonts/"
+fi
+
+# Bundle self-contained Node.js 22 + pi CLI runtime into Contents/Resources/Runtime/.
+if [[ "${PAPER_TERM_SKIP_BUNDLED_RUNTIME:-0}" != "1" ]]; then
+  "${ROOT_DIR}/scripts/bundle-runtime.sh"
+  ditto "${ROOT_DIR}/.vendor/runtime" "${RESOURCES_DIR}/Runtime"
+  rm -f "${RESOURCES_DIR}/Runtime/.stamp"
+fi
+
 # Bundle optional app icon and license files when present.
 for optional_res in \
   "${ROOT_DIR}/Resources/AppIcon.icns" \
@@ -69,6 +83,10 @@ plutil -lint "${CONTENTS_DIR}/Info.plist" >/dev/null
 # Remove any Finder/quarantine detritus before signing.
 xattr -cr "${APP_DIR}" 2>/dev/null || true
 
+is_macho_file() {
+  file -b "$1" 2>/dev/null | grep -q "Mach-O"
+}
+
 # Clean inside-out ad-hoc signing (never use --deep when signing; fail fast on error).
 sign_inside_out_adhoc() {
   local app_bundle="$1"
@@ -76,14 +94,18 @@ sign_inside_out_adhoc() {
 
   if [[ -d "${contents}/Frameworks" ]]; then
     while IFS= read -r -d '' item; do
-      codesign --force --sign - "${item}"
+      if [[ -d "${item}" ]] || is_macho_file "${item}"; then
+        codesign --force --sign - "${item}"
+      fi
     done < <(find "${contents}/Frameworks" -depth \( -name "*.dylib" -o -name "*.so" -o -name "*.framework" \) -print0)
   fi
 
   if [[ -d "${contents}/Resources" ]]; then
-    while IFS= read -r -d '' dylib; do
-      codesign --force --sign - "${dylib}"
-    done < <(find "${contents}/Resources" -type f \( -name "*.dylib" -o -name "*.so" \) -print0)
+    while IFS= read -r -d '' bin; do
+      if is_macho_file "${bin}"; then
+        codesign --force --sign - "${bin}"
+      fi
+    done < <(find "${contents}/Resources" -type f \( -name "*.dylib" -o -name "*.so" -o -name "*.node" -o -path "*/Runtime/bin/node" \) -print0)
 
     while IFS= read -r -d '' nested_bundle; do
       codesign --force --sign - "${nested_bundle}"

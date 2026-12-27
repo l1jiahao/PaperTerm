@@ -20,7 +20,8 @@ PaperTerm 是一款使用 Swift 6、AppKit、**MuPDF** 与 **Ghostty Metal** 打
 ## 核心特性
 
 - **原生 MuPDF 极速阅读器（左栏）：** 基于 MuPDF 1.28.7 的并发瓦片渲染，融合 macOS Tahoe Liquid Glass 统一 `52pt` 顶栏；支持丝滑连续滚动、智能/分键指针模式、目录大纲侧边栏、文内搜索、深色纸张护眼模式、拖拽打开 PDF 及 `paper://page/<n>` 深度链接。
-- **Ghostty Metal 现代终端（右栏）：** 由 `libghostty` 驱动的 Metal 硬件加速终端，提供**浅色 / 深色双主题**（终端外观、`pi` TUI 与公式配色实时联动）、多标签页 `pi` 与 Shell 会话、同步输出，并通过 **Kitty Graphics Protocol (`U=1`)** 与内置离线 MathJax + MuPDF SVG 光栅化在终端内直接渲染 Retina 高清 LaTeX 公式。
+- **Ghostty Metal 现代终端（右栏）：** 由 `libghostty` 驱动的 Metal 硬件加速终端，内置开源 **霞鹜文楷等宽（LXGW WenKai Mono）** 字体与 **浅色 / 深色双主题**（终端外观、`pi` TUI 与公式配色实时联动）、多标签页 `pi` 与 Shell 会话、同步输出，并通过 **Kitty Graphics Protocol (`U=1`)** 与内置离线 MathJax + MuPDF SVG 光栅化在终端内直接渲染 Retina 高清 LaTeX 公式。
+- **开箱即用自包含分发包：** 发布版 `.dmg` 直接在 `PaperTerm.app` 内置独立便携 **Node.js 22 + `pi` CLI** 运行时与 **霞鹜文楷等宽** 字体，首次启动弹出 3 步初始化向导（默认配置 **DeepSeek**，亦支持 OpenAI / Anthropic / Gemini / OpenRouter 或沿用全局 `~/.pi`），无需额外安装 Homebrew、Node.js 或 Zotero。
 - **实时阅读上下文与公式图表框选：** 原子写入 `PAPER_TERM_CONTEXT_FILE` JSON 快照，自动同步当前论文路径、页码、章节面包屑、目录预览、选中文本及上下文窗口；支持 `右键拖拽`、`⌥+拖拽`、`⌃+拖拽` 或 `⌘⇧S` 框选公式与图表，自动裁剪高清 PNG 并直接附加给多模态 Agent。
 - **本地 SQLite FTS5 / 中文 Trigram 检索、目录与阅读记忆：** 在本机维护 `~/Library/Application Support/PaperTerm/library.sqlite`（SQLite3 WAL 模式），支持英文 `unicode61` FTS5 + 中文/数学符号 trigram 子串检索、层级目录树（无书签 PDF 自动启发式构建目录）、长书优先当前页流式索引，以及按论文持久化的术语表与阅读记忆。
 - **可选 Zotero 无侵入同步：** 默认以只读快照方式读取 `~/Zotero/zotero.sqlite`（可在设置中自定义路径），支持 Zotero 7 本地 API（`localhost:23119`）回退与符号链接存储目录规范化解析，绝不修改 Zotero 数据库；无 Zotero 也可完全独立使用。
@@ -75,20 +76,15 @@ PAPER_TERM_BUNDLE_ONLY=1 ./scripts/run.sh
 
 ## 快速上手
 
-### 1. 搭配 `pi` 使用内置科研伴读扩展
+### 1. 首次启动初始化向导（内置 `pi` 运行时 · 默认 DeepSeek）
 
-使用 npm（需 Node.js 22+）全局安装 [`pi`](https://github.com/earendil-works/pi)：
+发布版 **PaperTerm** 已在 `PaperTerm.app` 内置独立 **Node.js + `pi` 运行时** 与 **霞鹜文楷等宽** 终端字体，拖入 `/Applications` 后即可直接启动，无需手动安装 Node.js 或 `npm install`。
 
-```bash
-npm install -g @earendil-works/pi-coding-agent
-```
-
-在 `~/.zshrc` 或 `pi` 配置中设置你的模型 API Key（如 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY`）。启动 **PaperTerm** 后，右侧终端会自动在独立干净的工作目录（`~/Library/Application Support/PaperTerm/workspace`）中加载内置伴读扩展启动 `pi`。
-
-1. 将 PDF 拖入左栏、按 **`⌘O`** 打开本地文件，或按 **`⌘P`** 从可选的 Zotero 文库检索论文。
-2. 左键划词选中段落，或使用 `右键拖拽` / `⌥+拖拽` / `⌃+拖拽` / **`⌘⇧S`** 框选任意公式与图表。
-3. 按 **`⌘⇧A`**（或直接在右侧终端输入问题），Agent 将自动获取当前页、章节路径、划词或截图内容进行回答。
-4. 常用内置斜杠命令：
+1. 首次打开会弹出 **3 步初始化向导**：选择语言与浅/深色终端外观 → 填写 **DeepSeek API Key**（内置 0 token 实时连通性测试，默认使用支持识图与思考的 `deepseek-flash`，也支持切换 OpenAI / Anthropic / Gemini / OpenRouter 或沿用已有 `~/.pi` 全局配置）→ 可选自动连接 Zotero 或导入本地 PDF 文件夹。
+2. 将 PDF 拖入左栏、按 **`⌘O`** 打开本地文件，或按 **`⌘P`** 从本地与 Zotero 文献库检索论文。
+3. 左键划词选中段落，或使用 `右键拖拽` / `⌥+拖拽` / `⌃+拖拽` / **`⌘⇧S`** 框选任意公式与图表。
+4. 按 **`⌘⇧A`**（或直接在右侧终端输入问题），Agent 将自动获取当前页、章节路径、划词或截图内容进行回答。
+5. 常用内置斜杠命令：
    - `/auto`、`/fast`、`/lite`、`/deep`、`/max` — 实时切换会话思考深度与速度预设
    - `/math` — 推导或解释公式，并以 Retina 高清图片渲染 LaTeX
    - `/trace` — 跨页追踪符号定义与引用关系

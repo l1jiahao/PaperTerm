@@ -18,7 +18,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     private let splitViewController = NSSplitViewController()
     private var backgroundSyncTask: Task<Void, Never>?
+    private var localImportTask: Task<Void, Never>?
     private var isShutDown = false
+    private var hasPerformedInitialTerminalFocus = false
+    private var lastZoteroDirectoryPath: String
 
     public init(
         initialPDFURL: URL? = nil,
@@ -35,6 +38,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 databaseURL: FileManager.default.temporaryDirectory.appendingPathComponent("paper_term_fallback.sqlite")
             ))
         self.zoteroSource = Self.makeZoteroSource(dataDirectory: preferences.resolvedZoteroDirectoryURL)
+        self.lastZoteroDirectoryPath = preferences.resolvedZoteroDirectoryURL.path
+        AgentLauncher.prewarmPiBinaryCache(preference: preferences.agentRuntimePreference)
+        PaperPageIndexer.prewarmEnginePool()
         self.pdfViewController = PDFReaderViewController(
             bridgeStore: bridgeStore,
             libraryStore: libraryStore,
@@ -53,6 +59,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             agentModeFileURL: preferences.agentModeFileURL,
             languageMode: preferences.languageMode
         )
+        self.terminalViewController.runtimePreference = preferences.agentRuntimePreference
+        let skipOnboardingEnv = ProcessInfo.processInfo.environment["PAPER_TERM_SKIP_ONBOARDING"] == "1"
+        if !preferences.hasCompletedOnboarding && !skipOnboardingEnv {
+            self.terminalViewController.deferInitialTabUntilReady = true
+        }
 
         let window = PaperTermWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1480, height: 920),
@@ -86,7 +97,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             name: .paperTermPreferencesDidChange,
             object: preferences
         )
-        if preferences.autoSyncZoteroOnLaunch {
+        if preferences.autoSyncZoteroOnLaunch && (preferences.hasCompletedOnboarding || skipOnboardingEnv) {
             syncZoteroInBackground(force: false)
         }
 
@@ -106,6 +117,94 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         pdfViewController.openPDF(at: url, initialPage: initialPage)
     }
 
+    @discardableResult
+    public func focusTerminalPane(trigger: TerminalAutoFocusTrigger = .explicitUserRequest) -> Bool {
+        let env = TerminalFocusEnvironment(
+            hasActiveTerminalSession: terminalViewController.activeSession != nil,
+            isWindowAttached: window != nil,
+            hasAttachedSheet: window?.attachedSheet != nil,
+            isEditingTextInput: TerminalFocusPolicy.isResponderEditingTextInput(window?.firstResponder),
+            isPDFSearchFieldFocused: pdfViewController.isSearchFieldFocused,
+            isTerminalAlreadyFocused: terminalViewController.isTerminalFocused
+        )
+        switch TerminalFocusPolicy.resolveFocusAction(trigger: trigger, environment: env) {
+        case .alreadyFocused:
+            return true
+        case .keepCurrentFocus:
+            return false
+        case .acquireFocus:
+            terminalViewController.focusActiveTerminal()
+            return terminalViewController.isTerminalFocused
+        }
+    }
+
+    public func presentOnboardingSheet() {
+        let sheet = OnboardingSheetController(
+            preferences: preferences,
+            libraryStore: libraryStore
+        )
+        sheet.onComplete = { [weak self] result in
+            guard let self else { return }
+            if result.shouldSyncZotero {
+                self.syncZoteroInBackground(force: true)
+            }
+            if self.terminalViewController.deferInitialTabUntilReady || self.terminalViewController.tabCount == 0 {
+                self.terminalViewController.ensureInitialTabOpened(focusAfterOpen: true)
+            } else if result.shouldRestartAgent {
+                self.terminalViewController.restartAgentSessions(focusAfterOpen: true)
+            }
+            self.schedulePostSheetTerminalFocus()
+        }
+        splitViewController.presentAsSheet(sheet)
+    }
+
+    public func presentImportLocalFolderPanel() {
+        let zh = preferences.languageMode.resolvedIsChinese
+        let panel = NSOpenPanel()
+        panel.title = L10n.t("Import Local PDF Folder", zh: "导入本地 PDF 文件夹", isChinese: zh)
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents")
+
+        let runImport: @MainActor (URL) -> Void = { [weak self] folderURL in
+            guard let self else { return }
+            self.localImportTask?.cancel()
+            let store = self.libraryStore
+            self.localImportTask = Task { [weak self] in
+                let summary = await Task.detached(priority: .userInitiated) {
+                    try? PaperPageIndexer.importLocalFolder(at: folderURL, into: store)
+                }.value
+                guard !Task.isCancelled, let self else { return }
+                let zhNow = self.preferences.languageMode.resolvedIsChinese
+                if let summary {
+                    self.pdfViewController.presentStatusToast(
+                        symbolName: "folder.badge.plus",
+                        message: L10n.t(
+                            "Imported \(summary.newlyAddedCount) new PDFs (\(summary.scannedPDFCount) found) · Press ⌘P",
+                            zh: "已导入 \(summary.newlyAddedCount) 篇新 PDF（共发现 \(summary.scannedPDFCount) 篇）· 按 ⌘P 检索",
+                            isChinese: zhNow
+                        ),
+                        isAccent: summary.newlyAddedCount > 0
+                    )
+                }
+            }
+        }
+
+        if let window {
+            panel.beginSheetModal(for: window) { [weak self] response in
+                Task { @MainActor in
+                    self?.schedulePostSheetTerminalFocus()
+                    if response == .OK, let url = panel.url {
+                        runImport(url)
+                    }
+                }
+            }
+        } else if panel.runModal() == .OK, let url = panel.url {
+            runImport(url)
+        }
+    }
+
     public func presentZoteroLibraryPicker() {
         zoteroSource = Self.makeZoteroSource(dataDirectory: preferences.resolvedZoteroDirectoryURL)
         let sheet = ZoteroLibrarySheetController(
@@ -119,6 +218,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 ? paper.pdfPath
                 : paper.resolvedPDFPath
             self?.openPDF(at: URL(fileURLWithPath: candidatePath), initialPage: matchedPage)
+        }
+        sheet.onDidDismiss = { [weak self] in
+            self?.schedulePostSheetTerminalFocus()
         }
         splitViewController.presentAsSheet(sheet)
     }
@@ -167,11 +269,20 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             cjkFallbackFamily: preferences.terminalCJKFallbackFontFamily
         )
         terminalViewController.setBoldEmphasisStyle(preferences.terminalBoldEmphasis)
-        terminalViewController.setAppearanceMode(preferences.terminalAppearance)
+        if terminalViewController.currentAppearanceMode != preferences.terminalAppearance {
+            terminalViewController.setAppearanceMode(preferences.terminalAppearance)
+        }
         terminalViewController.defaultStartupTabKind = preferences.startupTabPreset.sessionKind
+        terminalViewController.runtimePreference = preferences.agentRuntimePreference
         terminalViewController.setReadingMode(preferences.agentReadingMode)
-        terminalViewController.setLanguageMode(preferences.languageMode)
-        zoteroSource = Self.makeZoteroSource(dataDirectory: preferences.resolvedZoteroDirectoryURL)
+        if terminalViewController.currentLanguageMode != preferences.languageMode {
+            terminalViewController.setLanguageMode(preferences.languageMode)
+        }
+        let zoteroPath = preferences.resolvedZoteroDirectoryURL.path
+        if zoteroPath != lastZoteroDirectoryPath {
+            lastZoteroDirectoryPath = zoteroPath
+            zoteroSource = Self.makeZoteroSource(dataDirectory: preferences.resolvedZoteroDirectoryURL)
+        }
     }
 
     public func shutdown() {
@@ -179,9 +290,33 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         isShutDown = true
         NotificationCenter.default.removeObserver(self)
         backgroundSyncTask?.cancel()
+        localImportTask?.cancel()
         pdfViewController.shutdown()
         terminalViewController.shutdownAllSessions()
         bridgeStore.cleanup()
+    }
+
+    public func windowDidBecomeKey(_: Notification) {
+        guard !hasPerformedInitialTerminalFocus else { return }
+        hasPerformedInitialTerminalFocus = true
+        if terminalViewController.activeSession != nil {
+            _ = focusTerminalPane(trigger: .initialLaunch)
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                _ = self?.focusTerminalPane(trigger: .initialLaunch)
+            }
+        }
+    }
+
+    public func windowDidEndSheet(_: Notification) {
+        schedulePostSheetTerminalFocus()
+    }
+
+    private func schedulePostSheetTerminalFocus() {
+        _ = focusTerminalPane(trigger: .sheetDismissed)
+        DispatchQueue.main.async { [weak self] in
+            _ = self?.focusTerminalPane(trigger: .sheetDismissed)
+        }
     }
 
     public func windowWillClose(_: Notification) {
@@ -241,10 +376,35 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             self?.window?.title = "PaperTerm — \(title)"
         }
         pdfViewController.onDidOpenPDF = { [weak self] url in
-            self?.onDidOpenPDF?(url)
+            guard let self else { return }
+            self.onDidOpenPDF?(url)
+            _ = self.focusTerminalPane(trigger: .documentOpened)
+        }
+        pdfViewController.onDidFinishPointerInteraction = { [weak self] outcome in
+            guard let self else { return }
+            let trigger: TerminalAutoFocusTrigger =
+                switch outcome {
+                case .textSelection, .imageRegionCaptured:
+                    .pdfSelectionCompleted
+                case .canvasClick:
+                    .pdfCanvasClicked
+                }
+            _ = self.focusTerminalPane(trigger: trigger)
+        }
+        pdfViewController.onRequestFocusTerminal = { [weak self] in
+            self?.focusTerminalPane(trigger: .pdfSearchClosed) ?? false
+        }
+        pdfViewController.onDidDismissOpenPanel = { [weak self] in
+            self?.schedulePostSheetTerminalFocus()
         }
         terminalViewController.workspaceDirectoryProvider = { [weak self] in
             self?.preferences.resolvedAgentWorkspaceURL ?? AgentLauncher.defaultAgentWorkspaceDirectory()
+        }
+        terminalViewController.launchProfileProvider = { [weak self] in
+            self?.preferences.currentAgentLaunchProfile() ?? AgentLaunchProfile()
+        }
+        terminalViewController.onFallbackCopyWhenNoSelection = { [weak self] in
+            self?.pdfViewController.copyActiveSelectionIfAvailable() ?? false
         }
         terminalViewController.onRequestJumpToPage = { [weak self] pageIndex in
             self?.pdfViewController.jumpToPage(pageIndex)

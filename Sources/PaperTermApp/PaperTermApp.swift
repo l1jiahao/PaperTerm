@@ -12,6 +12,7 @@ import UniformTypeIdentifiers
 final class PaperTermAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var mainWindowController: MainWindowController?
     private var settingsWindowController: SettingsWindowController?
+    private var termSignalObserver: ProcessSignalObserver?
     private var pendingOpenURL: URL?
     private var pendingDeepLinkPage: Int?
     private var hasFinishedLaunching = false
@@ -40,6 +41,10 @@ final class PaperTermAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVal
         }
         if CommandLine.arguments.contains("--render-svg-batch") {
             runHeadlessRenderSVGBatch(arguments: Array(CommandLine.arguments.dropFirst()))
+            return
+        }
+        if CommandLine.arguments.contains("--extract-text") {
+            runHeadlessExtractText(arguments: Array(CommandLine.arguments.dropFirst()))
             return
         }
 
@@ -101,56 +106,27 @@ final class PaperTermAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVal
             do {
                 let pdfURL = URL(fileURLWithPath: pdfPath)
                 let engine = try MuPDFEngineBox(maxStoreBytes: 64 * 1024 * 1024)
-                let pipeline = try MuPDFRenderPipeline(fileURL: pdfURL, engine: engine)
                 let pageIndex = page1Based - 1
-                guard pageIndex >= 0 && pageIndex < pipeline.pageCount else {
-                    fputs("Page \(page1Based) out of range (1..\(pipeline.pageCount))\n", stderr)
+                let maxDim: CGFloat = (cropRect != nil) ? 2200.0 : 2000.0
+
+                // Single-page fast path: loads ONLY `pageIndex` without scanning all 600 page sizes.
+                let result: SinglePageRenderResult
+                do {
+                    result = try MuPDFRenderPipeline.renderSinglePageFile(
+                        fileURL: pdfURL,
+                        pageIndex: pageIndex,
+                        dpi: dpi,
+                        cropRect: cropRect,
+                        maxDimension: maxDim,
+                        inverted: false,
+                        engine: engine
+                    )
+                } catch PDFCoreError.invalidPageIndex(_, let total) {
+                    fputs("Page \(page1Based) out of range (1..\(total))\n", stderr)
                     exit(3)
                 }
 
-                let pageSize = pipeline.pageSizes[pageIndex]
-                var scale = dpi / 72.0
-                let fullPixelW = pageSize.width * scale
-                let fullPixelH = pageSize.height * scale
-
-                let tileX: Int
-                let tileY: Int
-                let tileW: Int
-                let tileH: Int
-                if let crop = cropRect {
-                    let rawW = fullPixelW * crop.width
-                    let rawH = fullPixelH * crop.height
-                    let maxDim = max(rawW, rawH)
-                    if maxDim > 2200 {
-                        scale *= 2200.0 / maxDim
-                    }
-                    let scaledW = pageSize.width * scale
-                    let scaledH = pageSize.height * scale
-                    tileX = max(0, Int((scaledW * crop.minX).rounded(.down)))
-                    tileY = max(0, Int((scaledH * crop.minY).rounded(.down)))
-                    tileW = max(1, Int((scaledW * crop.width).rounded(.up)))
-                    tileH = max(1, Int((scaledH * crop.height).rounded(.up)))
-                } else {
-                    let maxDim = max(fullPixelW, fullPixelH)
-                    if maxDim > 2000 {
-                        scale *= 2000.0 / maxDim
-                    }
-                    tileX = 0
-                    tileY = 0
-                    tileW = max(1, Int((pageSize.width * scale).rounded(.up)))
-                    tileH = max(1, Int((pageSize.height * scale).rounded(.up)))
-                }
-
-                let bitmap = try await pipeline.renderTile(
-                    pageIndex: pageIndex,
-                    scale: scale,
-                    tileX: tileX,
-                    tileY: tileY,
-                    tileWidth: tileW,
-                    tileHeight: tileH,
-                    inverted: false
-                )
-
+                let bitmap = result.bitmap
                 let outURL = URL(fileURLWithPath: outputPath)
                 try FileManager.default.createDirectory(
                     at: outURL.deletingLastPathComponent(),
@@ -177,7 +153,7 @@ final class PaperTermAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVal
                     "ok": true,
                     "path": outURL.path,
                     "page": page1Based,
-                    "pageCount": pipeline.pageCount,
+                    "pageCount": result.pageCount,
                     "width": bitmap.image.width,
                     "height": bitmap.image.height,
                 ]
@@ -208,12 +184,12 @@ final class PaperTermAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVal
         }
 
         let manifestPath = (arguments[flagIdx + 1] as NSString).expandingTildeInPath
-        struct SVGJob: Decodable {
+        struct SVGJob: Decodable, Sendable {
             let svgPath: String
             let pngPath: String
             let dpi: Double?
         }
-        struct SVGJobResult: Encodable {
+        struct SVGJobResult: Encodable, Sendable {
             let ok: Bool
             let pngPath: String
             let width: Int
@@ -231,78 +207,96 @@ final class PaperTermAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVal
         Task.detached(priority: .userInitiated) {
             do {
                 let engine = try MuPDFEngineBox(maxStoreBytes: 32 * 1024 * 1024)
-                var results: [SVGJobResult] = []
-                results.reserveCapacity(jobs.count)
+                let maxWorkers = min(6, max(1, min(jobs.count, ProcessInfo.processInfo.activeProcessorCount)))
+                var indexedResults: [(Int, SVGJobResult)] = []
+                indexedResults.reserveCapacity(jobs.count)
 
-                for job in jobs {
-                    do {
-                        let svgURL = URL(fileURLWithPath: (job.svgPath as NSString).expandingTildeInPath)
-                        let pngURL = URL(fileURLWithPath: (job.pngPath as NSString).expandingTildeInPath)
-                        let pipeline = try MuPDFRenderPipeline(
-                            fileURL: svgURL,
-                            engine: engine,
-                            cacheBudgetBytes: 16 * 1024 * 1024,
-                            maxConcurrentRenders: 1
-                        )
-                        guard pipeline.pageCount >= 1 else {
-                            results.append(
-                                SVGJobResult(ok: false, pngPath: pngURL.path, width: 0, height: 0, error: "Empty SVG"))
-                            continue
+                await withTaskGroup(of: (Int, SVGJobResult).self) { group in
+                    var nextIndex = 0
+
+                    func enqueueNext() {
+                        guard nextIndex < jobs.count else { return }
+                        let idx = nextIndex
+                        let job = jobs[idx]
+                        nextIndex += 1
+                        group.addTask {
+                            let svgURL = URL(fileURLWithPath: (job.svgPath as NSString).expandingTildeInPath)
+                            let pngURL = URL(fileURLWithPath: (job.pngPath as NSString).expandingTildeInPath)
+                            do {
+                                let dpi = CGFloat(min(max(job.dpi ?? 144.0, 72.0), 288.0))
+                                let rendered = try MuPDFRenderPipeline.renderSinglePageFile(
+                                    fileURL: svgURL,
+                                    pageIndex: 0,
+                                    dpi: dpi,
+                                    cropRect: nil,
+                                    maxDimension: 2200,
+                                    inverted: false,
+                                    engine: engine
+                                )
+                                try FileManager.default.createDirectory(
+                                    at: pngURL.deletingLastPathComponent(),
+                                    withIntermediateDirectories: true
+                                )
+                                guard
+                                    let dest = CGImageDestinationCreateWithURL(
+                                        pngURL as CFURL,
+                                        UTType.png.identifier as CFString,
+                                        1,
+                                        nil
+                                    )
+                                else {
+                                    return (
+                                        idx,
+                                        SVGJobResult(
+                                            ok: false, pngPath: pngURL.path, width: 0, height: 0,
+                                            error: "PNG destination error")
+                                    )
+                                }
+                                CGImageDestinationAddImage(dest, rendered.bitmap.image, nil)
+                                guard CGImageDestinationFinalize(dest) else {
+                                    return (
+                                        idx,
+                                        SVGJobResult(
+                                            ok: false, pngPath: pngURL.path, width: 0, height: 0,
+                                            error: "PNG finalize error")
+                                    )
+                                }
+                                return (
+                                    idx,
+                                    SVGJobResult(
+                                        ok: true,
+                                        pngPath: pngURL.path,
+                                        width: rendered.bitmap.image.width,
+                                        height: rendered.bitmap.image.height,
+                                        error: nil
+                                    )
+                                )
+                            } catch {
+                                return (
+                                    idx,
+                                    SVGJobResult(
+                                        ok: false,
+                                        pngPath: pngURL.path,
+                                        width: 0,
+                                        height: 0,
+                                        error: error.localizedDescription
+                                    )
+                                )
+                            }
                         }
-                        let dpi = CGFloat(min(max(job.dpi ?? 144.0, 72.0), 288.0))
-                        let pageSize = pipeline.pageSizes[0]
-                        var scale = dpi / 72.0
-                        let maxDim = max(pageSize.width * scale, pageSize.height * scale)
-                        if maxDim > 2200 {
-                            scale *= 2200.0 / maxDim
-                        }
-                        let bitmap = try await pipeline.renderPage(pageIndex: 0, scale: scale, inverted: false)
-                        try FileManager.default.createDirectory(
-                            at: pngURL.deletingLastPathComponent(),
-                            withIntermediateDirectories: true
-                        )
-                        guard
-                            let dest = CGImageDestinationCreateWithURL(
-                                pngURL as CFURL,
-                                UTType.png.identifier as CFString,
-                                1,
-                                nil
-                            )
-                        else {
-                            results.append(
-                                SVGJobResult(
-                                    ok: false, pngPath: pngURL.path, width: 0, height: 0,
-                                    error: "PNG destination error"))
-                            continue
-                        }
-                        CGImageDestinationAddImage(dest, bitmap.image, nil)
-                        guard CGImageDestinationFinalize(dest) else {
-                            results.append(
-                                SVGJobResult(
-                                    ok: false, pngPath: pngURL.path, width: 0, height: 0, error: "PNG finalize error"))
-                            continue
-                        }
-                        results.append(
-                            SVGJobResult(
-                                ok: true,
-                                pngPath: pngURL.path,
-                                width: bitmap.image.width,
-                                height: bitmap.image.height,
-                                error: nil
-                            )
-                        )
-                    } catch {
-                        results.append(
-                            SVGJobResult(
-                                ok: false,
-                                pngPath: job.pngPath,
-                                width: 0,
-                                height: 0,
-                                error: error.localizedDescription
-                            )
-                        )
+                    }
+
+                    for _ in 0..<maxWorkers {
+                        enqueueNext()
+                    }
+                    for await result in group {
+                        indexedResults.append(result)
+                        enqueueNext()
                     }
                 }
+
+                indexedResults.sort { $0.0 < $1.0 }
+                let results = indexedResults.map(\.1)
 
                 if let encoded = try? JSONEncoder().encode(results),
                     let jsonText = String(data: encoded, encoding: .utf8)
@@ -318,11 +312,72 @@ final class PaperTermAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVal
         dispatchMain()
     }
 
+    /// Zero-dependency display-list-free CLI text extractor for fast cold-start `paper_read_pages` fallback.
+    /// Usage: PaperTermApp --extract-text <pdfPath> <startPage1Based> [endPage1Based]
+    /// Prints compact JSON: {"pageCount":602,"pages":[{"page":49,"text":"..."}]}
+    private static func runHeadlessExtractText(arguments: [String]) {
+        guard let flagIdx = arguments.firstIndex(of: "--extract-text"),
+            arguments.count > flagIdx + 2
+        else {
+            fputs("Usage: PaperTermApp --extract-text <pdfPath> <startPage> [endPage]\n", stderr)
+            exit(2)
+        }
+
+        let pdfPath = (arguments[flagIdx + 1] as NSString).expandingTildeInPath
+        guard let startPage = Int(arguments[flagIdx + 2]), startPage >= 1 else {
+            fputs("Invalid 1-based startPage: \(arguments[flagIdx + 2])\n", stderr)
+            exit(2)
+        }
+
+        var endPage: Int?
+        if arguments.count > flagIdx + 3, !arguments[flagIdx + 3].hasPrefix("--") {
+            guard let parsedEnd = Int(arguments[flagIdx + 3]), parsedEnd >= 1 else {
+                fputs("Invalid 1-based endPage: \(arguments[flagIdx + 3])\n", stderr)
+                exit(2)
+            }
+            endPage = parsedEnd
+        }
+
+        do {
+            let pdfURL = URL(fileURLWithPath: pdfPath)
+            let batch = try MuPDFTextExtractor.extractPageRange(
+                fileURL: pdfURL,
+                startPage: startPage,
+                endPage: endPage,
+                maxPages: 24,
+                strictStartBounds: true
+            )
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let data = try encoder.encode(batch)
+            if let jsonText = String(data: data, encoding: .utf8) {
+                print(jsonText)
+                fflush(stdout)
+            }
+            exit(0)
+        } catch PDFCoreError.invalidPageIndex(_, let total) {
+            fputs("Page \(startPage) out of range (1..\(total))\n", stderr)
+            exit(3)
+        } catch {
+            fputs("Extract text error: \(error.localizedDescription)\n", stderr)
+            exit(1)
+        }
+    }
+
     // MARK: - App Lifecycle
 
     func applicationDidFinishLaunching(_: Notification) {
         hasFinishedLaunching = true
+        _ = AppPreferences.registerBundledFontsIfNeeded()
         setupMainMenu()
+        termSignalObserver = ProcessSignalObserver(signalNumber: SIGTERM) {
+            Task { @MainActor in
+                PaperTermAppDelegate.dismissAllAttachedSheets()
+                DispatchQueue.main.async {
+                    NSApp.terminate(nil)
+                }
+            }
+        }
 
         NotificationCenter.default.addObserver(
             self,
@@ -336,7 +391,13 @@ final class PaperTermAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVal
         pendingOpenURL = nil
         pendingDeepLinkPage = nil
 
-        _ = ensureMainWindow(initialPDFURL: cliPDF, initialPage: initialPage, activate: true)
+        let controller = ensureMainWindow(initialPDFURL: cliPDF, initialPage: initialPage, activate: true)
+        let skipOnboarding = ProcessInfo.processInfo.environment["PAPER_TERM_SKIP_ONBOARDING"] == "1"
+        if !AppPreferences.shared.hasCompletedOnboarding && !skipOnboarding {
+            DispatchQueue.main.async { [weak controller] in
+                controller?.presentOnboardingSheet()
+            }
+        }
     }
 
     func application(_: NSApplication, open urls: [URL]) {
@@ -384,8 +445,22 @@ final class PaperTermAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVal
         false
     }
 
+    func applicationShouldTerminate(_: NSApplication) -> NSApplication.TerminateReply {
+        Self.dismissAllAttachedSheets()
+        return .terminateNow
+    }
+
     func applicationWillTerminate(_: Notification) {
         mainWindowController?.shutdown()
+    }
+
+    private static func dismissAllAttachedSheets() {
+        for window in NSApp.windows {
+            for sheet in window.sheets {
+                window.endSheet(sheet)
+                sheet.orderOut(nil)
+            }
+        }
     }
 
     @discardableResult
@@ -550,6 +625,13 @@ final class PaperTermAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVal
         appMenu.addItem(
             makeItem(L10n.t("Settings…", zh: "设置…", isChinese: zh), action: #selector(handleOpenSettings), key: ",")
         )
+        appMenu.addItem(
+            makeItem(
+                L10n.t("Setup Assistant…", zh: "初始化向导…", isChinese: zh),
+                action: #selector(handleRunSetupAssistant),
+                key: ""
+            )
+        )
         appMenu.addItem(.separator())
         appMenu.addItem(
             withTitle: L10n.t("Hide PaperTerm", zh: "隐藏 PaperTerm", isChinese: zh),
@@ -570,9 +652,11 @@ final class PaperTermAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVal
         )
         appMenu.addItem(.separator())
         appMenu.addItem(
-            withTitle: L10n.t("Quit PaperTerm", zh: "退出 PaperTerm", isChinese: zh),
-            action: #selector(NSApplication.terminate(_:)),
-            keyEquivalent: "q"
+            makeItem(
+                L10n.t("Quit PaperTerm", zh: "退出 PaperTerm", isChinese: zh),
+                action: #selector(handleQuit),
+                key: "q"
+            )
         )
         appItem.submenu = appMenu
         mainMenu.addItem(appItem)
@@ -599,9 +683,16 @@ final class PaperTermAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVal
         fileMenu.addItem(.separator())
         fileMenu.addItem(
             makeItem(
-                L10n.t("Open from Zotero Library…", zh: "从 Zotero 文献库打开…", isChinese: zh),
+                L10n.t("Open from Library…", zh: "打开文献库…", isChinese: zh),
                 action: #selector(handleOpenZoteroLibrary),
                 key: "p"
+            )
+        )
+        fileMenu.addItem(
+            makeItem(
+                L10n.t("Import Local PDF Folder…", zh: "导入本地 PDF 文件夹…", isChinese: zh),
+                action: #selector(handleImportLocalFolder),
+                key: ""
             )
         )
         fileMenu.addItem(
@@ -930,10 +1021,35 @@ final class PaperTermAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVal
                     guard let self else { return }
                     let controller = self.ensureMainWindow(activate: false)
                     controller.syncZoteroInBackground(force: true, onComplete: completion)
+                },
+                onRequestRestartAgent: { [weak self] in
+                    guard let self else { return }
+                    let controller = self.ensureMainWindow(activate: true)
+                    controller.terminalViewController.restartAgentSessions(focusAfterOpen: true)
+                },
+                onRequestShowOnboarding: { [weak self] in
+                    self?.handleRunSetupAssistant()
                 }
             )
         }
         settingsWindowController?.present()
+    }
+
+    @objc private func handleRunSetupAssistant() {
+        let controller = ensureMainWindow(activate: true)
+        controller.presentOnboardingSheet()
+    }
+
+    @objc private func handleQuit() {
+        Self.dismissAllAttachedSheets()
+        DispatchQueue.main.async {
+            NSApp.terminate(nil)
+        }
+    }
+
+    @objc private func handleImportLocalFolder() {
+        let controller = ensureMainWindow(activate: true)
+        controller.presentImportLocalFolderPanel()
     }
 
     @objc private func handleNewWindow() {
@@ -993,7 +1109,9 @@ final class PaperTermAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVal
         mainWindowController?.pdfViewController.setPointerMode(.splitButton, showFeedback: true)
     }
     @objc private func handleFocusPDF() { mainWindowController?.pdfViewController.focusReader() }
-    @objc private func handleFocusTerminal() { mainWindowController?.terminalViewController.focusActiveTerminal() }
+    @objc private func handleFocusTerminal() {
+        _ = mainWindowController?.focusTerminalPane(trigger: .explicitUserRequest)
+    }
     @objc private func handleToggleRegionCapture() { mainWindowController?.pdfViewController.toggleImageRegionMode() }
     @objc private func handleAskAgent() { mainWindowController?.pdfViewController.triggerAskAgent() }
 

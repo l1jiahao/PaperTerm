@@ -1,7 +1,7 @@
 import { allocateImageId, getCellDimensions, renderImage } from "@earendil-works/pi-tui";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -55,6 +55,8 @@ interface BatchRenderResultItem {
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const PREF_MODE_FILE = join(homedir(), "Library", "Application Support", "PaperTerm", "math-render-mode");
+const DEFAULT_DISK_CACHE_DIR = join(homedir(), "Library", "Application Support", "PaperTerm", "cache", "math-png");
+const DISK_CACHE_VERSION = 1;
 
 let cachedTexToSvgFn: ((latex: string, options?: Record<string, unknown>) => SvgRenderResult | null) | null | undefined;
 let sessionModeOverride: MathRenderMode | null = null;
@@ -64,9 +66,174 @@ let cachedFileMode: { value: MathRenderMode | null; checkedAt: number } = { valu
 const formulaPngCache = new Map<string, CachedFormulaPng>();
 const failedFormulaCache = new Set<string>();
 const kittyImageIdCache = new Map<string, number>();
+const kittyBlockCache = new Map<string, string>();
+const markdownTransformCache = new Map<string, string>();
+let lastVerifiedDiskCacheDir: string | null = null;
+let diskWritesSincePrune = 0;
 
 const MAX_PNG_CACHE = 128;
+const MAX_FAILED_CACHE = 128;
 const MAX_ID_CACHE = 512;
+const MAX_KITTY_BLOCK_CACHE = 512;
+const MAX_MARKDOWN_TRANSFORM_CACHE = 64;
+const MAX_DISK_CACHE_ENTRIES = 500;
+
+function getDiskCacheDir(): string | null {
+    const override = process.env.PAPER_TERM_MATH_CACHE_DIR?.trim();
+    if (override === "0" || override === "off" || override === "none") return null;
+    return override && override.length > 0 ? override : DEFAULT_DISK_CACHE_DIR;
+}
+
+function recordFailedFormula(hash: string): void {
+    failedFormulaCache.delete(hash);
+    failedFormulaCache.add(hash);
+    if (failedFormulaCache.size > MAX_FAILED_CACHE) {
+        const oldest = failedFormulaCache.values().next().value;
+        if (oldest !== undefined) failedFormulaCache.delete(oldest);
+    }
+}
+
+function readFormulaFromDiskCache(hash: string): CachedFormulaPng | null {
+    const dir = getDiskCacheDir();
+    if (!dir) return null;
+    const metaPath = join(dir, `${hash}.json`);
+    const pngPath = join(dir, `${hash}.png`);
+    if (!existsSync(metaPath) || !existsSync(pngPath)) return null;
+    try {
+        const meta = JSON.parse(readFileSync(metaPath, "utf8")) as {
+            v?: number;
+            widthPx?: number;
+            heightPx?: number;
+            svgWidth?: number;
+            svgHeight?: number;
+            emPx?: number;
+        };
+        if (
+            meta.v !== DISK_CACHE_VERSION ||
+            typeof meta.widthPx !== "number" ||
+            typeof meta.heightPx !== "number" ||
+            typeof meta.svgWidth !== "number" ||
+            typeof meta.svgHeight !== "number" ||
+            typeof meta.emPx !== "number"
+        ) {
+            return null;
+        }
+        const pngBuf = readFileSync(pngPath);
+        if (pngBuf.length < 32 || pngBuf[0] !== 0x89 || pngBuf[1] !== 0x50 || pngBuf[2] !== 0x4e || pngBuf[3] !== 0x47) {
+            return null;
+        }
+        const entry: CachedFormulaPng = {
+            base64: pngBuf.toString("base64"),
+            widthPx: meta.widthPx,
+            heightPx: meta.heightPx,
+            svgWidth: meta.svgWidth,
+            svgHeight: meta.svgHeight,
+            emPx: meta.emPx,
+        };
+        setCachedPng(hash, entry);
+        return entry;
+    } catch {
+        return null;
+    }
+}
+
+export function atomicWriteFileSync(targetPath: string, data: Buffer | string, encoding: BufferEncoding = "utf8"): void {
+    const nonce = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+    const tmpPath = `${targetPath}.${nonce}.tmp`;
+    try {
+        if (typeof data === "string") {
+            writeFileSync(tmpPath, data, encoding);
+        } else {
+            writeFileSync(tmpPath, data);
+        }
+        renameSync(tmpPath, targetPath);
+    } catch (err) {
+        try {
+            if (existsSync(tmpPath)) unlinkSync(tmpPath);
+        } catch {
+            // Best-effort cleanup of temp file.
+        }
+        throw err;
+    }
+}
+
+function writeFormulaToDiskCache(hash: string, pngBytes: Buffer, entry: CachedFormulaPng): void {
+    const dir = getDiskCacheDir();
+    if (!dir) return;
+    try {
+        if (lastVerifiedDiskCacheDir !== dir || !existsSync(dir)) {
+            mkdirSync(dir, { recursive: true });
+            lastVerifiedDiskCacheDir = dir;
+        }
+        // Write PNG atomically first, then JSON sidecar atomically, so concurrent readers
+        // never observe a metadata sidecar pointing at a missing or truncated PNG.
+        atomicWriteFileSync(join(dir, `${hash}.png`), pngBytes);
+        atomicWriteFileSync(
+            join(dir, `${hash}.json`),
+            JSON.stringify({
+                v: DISK_CACHE_VERSION,
+                widthPx: entry.widthPx,
+                heightPx: entry.heightPx,
+                svgWidth: entry.svgWidth,
+                svgHeight: entry.svgHeight,
+                emPx: entry.emPx,
+            }),
+            "utf8"
+        );
+        diskWritesSincePrune += 1;
+        if (diskWritesSincePrune >= 25) {
+            diskWritesSincePrune = 0;
+            pruneDiskCache(dir);
+        }
+    } catch {
+        // Disk cache is strictly opportunistic; ignore I/O errors.
+    }
+}
+
+function pruneDiskCache(dir: string): void {
+    try {
+        const allEntries = readdirSync(dir);
+        const now = Date.now();
+        // Opportunistically reap abandoned .tmp files left behind by hard-killed processes (>10 min old).
+        for (const f of allEntries) {
+            if (!f.endsWith(".tmp")) continue;
+            const p = join(dir, f);
+            try {
+                if (now - statSync(p).mtimeMs > 10 * 60 * 1000) unlinkSync(p);
+            } catch {}
+        }
+        const files = allEntries.filter((f) => f.endsWith(".json"));
+        if (files.length <= MAX_DISK_CACHE_ENTRIES) return;
+        const stamped = files.map((f) => {
+            const p = join(dir, f);
+            let mtimeMs = 0;
+            try {
+                mtimeMs = statSync(p).mtimeMs;
+            } catch {}
+            return { hash: f.slice(0, -5), mtimeMs };
+        });
+        stamped.sort((a, b) => a.mtimeMs - b.mtimeMs);
+        const toRemove = stamped.length - Math.floor(MAX_DISK_CACHE_ENTRIES * 0.85);
+        for (let i = 0; i < toRemove; i++) {
+            const h = stamped[i].hash;
+            try {
+                unlinkSync(join(dir, `${h}.json`));
+            } catch {}
+            try {
+                unlinkSync(join(dir, `${h}.png`));
+            } catch {}
+        }
+    } catch {
+        // Best-effort pruning.
+    }
+}
+
+export function prewarmMathRenderer(): boolean {
+    if (getEffectiveMathRenderMode() !== "image" || !isKittyGraphicsAvailable()) {
+        return false;
+    }
+    return loadTexToSvg() !== null;
+}
 
 function loadTexToSvg(): ((latex: string, options?: Record<string, unknown>) => SvgRenderResult | null) | null {
     if (cachedTexToSvgFn !== undefined) {
@@ -89,10 +256,12 @@ function loadTexToSvg(): ((latex: string, options?: Record<string, unknown>) => 
 
 export function setSessionMathRenderMode(mode: MathRenderMode | null): void {
     sessionModeOverride = mode;
+    markdownTransformCache.clear();
 }
 
 export function setSessionMathTheme(theme: MathTheme | null): void {
     sessionMathThemeOverride = theme;
+    markdownTransformCache.clear();
 }
 
 export function getEffectiveMathTheme(): MathTheme {
@@ -219,10 +388,11 @@ function renderUncachedFormulasBatch(
     for (let i = 0; i < items.length; i++) {
         const { hash, latex } = items[i];
         if (formulaPngCache.has(hash) || failedFormulaCache.has(hash)) continue;
+        if (readFormulaFromDiskCache(hash)) continue;
         try {
             const svgRes = renderMathTexToSvg(latex, { theme, display: true, emPx: 18, padX: 14, padY: 10 });
             if (!svgRes || !svgRes.svg) {
-                failedFormulaCache.add(hash);
+                recordFailedFormula(hash);
                 continue;
             }
             const svgPath = join(workDir, `eq_${stamp}_${i}.svg`);
@@ -237,7 +407,7 @@ function renderUncachedFormulasBatch(
                 emPx: svgRes.emPx,
             });
         } catch {
-            failedFormulaCache.add(hash);
+            recordFailedFormula(hash);
         }
     }
 
@@ -262,17 +432,19 @@ function renderUncachedFormulasBatch(
             const job = jobs[i];
             const res = parsed[i];
             if (res?.ok && existsSync(job.pngPath)) {
-                const base64 = readFileSync(job.pngPath).toString("base64");
-                setCachedPng(job.hash, {
-                    base64,
+                const pngBytes = readFileSync(job.pngPath);
+                const entry: CachedFormulaPng = {
+                    base64: pngBytes.toString("base64"),
                     widthPx: res.width,
                     heightPx: res.height,
                     svgWidth: job.svgWidth,
                     svgHeight: job.svgHeight,
                     emPx: job.emPx,
-                });
+                };
+                setCachedPng(job.hash, entry);
+                writeFormulaToDiskCache(job.hash, pngBytes, entry);
             } else {
-                failedFormulaCache.add(job.hash);
+                recordFailedFormula(job.hash);
             }
         }
     } catch {
@@ -288,8 +460,20 @@ function renderUncachedFormulasBatch(
     }
 }
 
-function buildKittyMarkdownBlock(entry: CachedFormulaPng, imageId: number, availableWidth: number): string | null {
+function buildKittyMarkdownBlock(
+    formulaHash: string,
+    occurrenceIndex: number,
+    entry: CachedFormulaPng,
+    imageId: number,
+    availableWidth: number
+): string | null {
     const cellDims = getCellDimensions();
+    const blockKey = `${formulaHash}:${occurrenceIndex}:${imageId}:${availableWidth}:${cellDims.widthPx}x${cellDims.heightPx}`;
+    const cachedBlock = kittyBlockCache.get(blockKey);
+    if (cachedBlock !== undefined) {
+        return cachedBlock;
+    }
+
     const heightInEms = entry.svgHeight / Math.max(1, entry.emPx);
     // Match surrounding 13.5pt terminal text optical density: ~0.92 rows per em (typically 2-4 rows).
     const desiredRows = Math.max(2, Math.min(9, Math.round(heightInEms * 0.92)));
@@ -317,7 +501,14 @@ function buildKittyMarkdownBlock(entry: CachedFormulaPng, imageId: number, avail
     // followed by non-breaking space rows matching the image height so Markdown reserves exact vertical space.
     const imageLine = `\`  ${rendered.sequence}\``;
     const padRows = Array.from({ length: Math.max(0, rendered.rows - 1) }, () => "\u00a0");
-    return padRows.length > 0 ? `${imageLine}  \n${padRows.join("  \n")}` : imageLine;
+    const block = padRows.length > 0 ? `${imageLine}  \n${padRows.join("  \n")}` : imageLine;
+    kittyBlockCache.delete(blockKey);
+    kittyBlockCache.set(blockKey, block);
+    if (kittyBlockCache.size > MAX_KITTY_BLOCK_CACHE) {
+        const oldest = kittyBlockCache.keys().next().value;
+        if (oldest !== undefined) kittyBlockCache.delete(oldest);
+    }
+    return block;
 }
 
 // MARK: - Inline Unicode Math Polish (upgrades symbols that pi-tui's built-in latex.js omits)
@@ -364,7 +555,7 @@ const UPPER_SUPERSCRIPTS: Record<string, string> = {
     U: "ᵁ", V: "ⱽ", W: "ᵂ",
 };
 
-export function polishLatexForUnicodeFallback(expr: string): string {
+export function polishLatexForUnicodeFallback(expr: string, options?: { escapeTablePipes?: boolean }): string {
     let out = expr;
     // Blackboard bold (\mathbb{E} -> 𝔼, \mathbb{1} -> 𝟙)
     out = out.replace(/\\mathbb\{([A-Z1])\}/g, (_m, ch: string) => EXTRA_BLACKBOARD[ch] ?? _m);
@@ -374,8 +565,11 @@ export function polishLatexForUnicodeFallback(expr: string): string {
     out = out.replace(/\\(?:mathbf|bm|boldsymbol)\{([A-Za-z0-9]+)\}/g, (_m, body: string) =>
         Array.from(body, (ch) => MATHBF_MAP[ch] ?? ch).join("")
     );
-    // Transpose (^\top / ^{\top} / ^T / ^{T} -> ᵀ)
-    out = out.replace(/\^(?:\{\\top\}|\\top|\{T\}|T(?![A-Za-z]))/g, "ᵀ");
+    // Transpose (^\top / ^{\top} / ^\mathsf{T} / ^\mathrm{T} / ^\intercal / ^T / ^{T} -> ᵀ)
+    out = out.replace(
+        /\^(?:\{\\(?:top|intercal|mathsf\{T\}|mathrm\{T\})\}|\\(?:top|intercal|mathsf\{T\}|mathrm\{T\})|\{T\}|T(?![A-Za-z]))/g,
+        "ᵀ"
+    );
     // Prime & asterisk superscripts
     out = out.replace(/\^(?:\{\\prime\}|\\prime)/g, "′");
     out = out.replace(/\^(?:\{\*\}|\*)/g, "∗");
@@ -386,11 +580,131 @@ export function polishLatexForUnicodeFallback(expr: string): string {
         /_(?:\{\\(beta|gamma|rho|phi|varphi|chi)\}|\\(beta|gamma|rho|phi|varphi|chi)(?![A-Za-z]))/g,
         (_m, g1?: string, g2?: string) => GREEK_SUBSCRIPTS[g1 ?? g2 ?? ""] ?? _m
     );
+    if (options?.escapeTablePipes && out.includes("|")) {
+        // Inside GFM Markdown table rows, raw `|` splits columns before inline math runs, and `\|` gets unescaped
+        // to single `|` instead of norm `‖`. Replace `\|` with Unicode `‖` and bare `|` with `\vert{}`.
+        out = out.replace(/\\\|/g, "‖");
+        out = out.replace(/\|/g, "\\vert{}");
+    }
     return out;
 }
 
-function polishInlineMathInLine(line: string): string {
-    // Walk character by character so inline code spans (`...`) are never touched.
+const TABLE_DELIMITER_ROW_RE = /^ {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/;
+
+function isEscapedAt(source: string, index: number): boolean {
+    let backslashes = 0;
+    for (let pos = index - 1; pos >= 0 && source[pos] === "\\"; pos--) {
+        backslashes++;
+    }
+    return backslashes % 2 === 1;
+}
+
+function findUnescapedDelimiter(source: string, delimiter: string, start: number): number {
+    let idx = source.indexOf(delimiter, start);
+    while (idx >= 0 && isEscapedAt(source, idx)) {
+        idx = source.indexOf(delimiter, idx + delimiter.length);
+    }
+    return idx;
+}
+
+function isLikelyCurrencyPrefix(inner: string): boolean {
+    if (!/^\d/.test(inner)) return false;
+    // E.g. "$5元，当$x>0$" -> inner "5元，当", or "$10 | $O(n)$" -> inner "10 | "
+    const hasCjkOutsideText =
+        /[\u3400-\u9fff\u3000-\u303f\uff00-\uffef]/.test(inner.replace(/\\(?:text|mathrm|operatorname)\{[^}]*\}/g, ""));
+    if (hasCjkOutsideText && /^\d+(?:[.,]\d+)?(?:\s*(?:[元万亿美刀美元欧元英镑块个次%]|USD|RMB|CNY|EUR|k|M|B))?(?:[\s，。、；：！？（(]|$)/.test(inner)) {
+        return true;
+    }
+    if (/^\d+(?:[.,]\d+)?(?:\s*(?:USD|RMB|CNY|EUR|k|M|B|%))?\s*\|/.test(inner)) {
+        return true;
+    }
+    return false;
+}
+
+function hasLaterInlineDollarMath(line: string, fromIndex: number): boolean {
+    const nextOpen = findUnescapedDelimiter(line, "$", fromIndex);
+    if (nextOpen < 0 || line[nextOpen + 1] === "$") return false;
+    const nextClose = findUnescapedDelimiter(line, "$", nextOpen + 1);
+    return nextClose > nextOpen + 1;
+}
+
+/**
+ * Distinguishes a GFM table cell boundary `|` (depth 0 with spaces on both sides, trailing unbalanced `|`,
+ * or adjacent CJK prose) from mathematical `|` inside balanced delimiters (`P(y | x)`, `\mathbb{E}[Y | X]`,
+ * `\{x \in \mathbb{R} | x > 0\}`) or balanced absolute-value bars (`|x|`, `|x| + |y|`).
+ */
+function hasTableCellBoundaryPipe(inner: string): boolean {
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    let braceDepth = 0;
+    let topLevelPipes = 0;
+    let topLevelPipeHasBothSpaces = false;
+    let topLevelPipeTouchesCjk = false;
+
+    for (let idx = 0; idx < inner.length; idx++) {
+        const ch = inner[idx];
+        if (ch === "\\" && idx + 1 < inner.length) {
+            const next = inner[idx + 1];
+            if (next === "{") braceDepth++;
+            else if (next === "}") braceDepth = Math.max(0, braceDepth - 1);
+            // Skip escaped chars including `\|` (LaTeX norm), `\(`, `\)`, etc.
+            idx++;
+            continue;
+        }
+        if (ch === "(") parenDepth++;
+        else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
+        else if (ch === "[") bracketDepth++;
+        else if (ch === "]") bracketDepth = Math.max(0, bracketDepth - 1);
+        else if (ch === "{") braceDepth++;
+        else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
+        else if (ch === "|" && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+            topLevelPipes++;
+            const prevCh = idx > 0 ? inner[idx - 1] : "";
+            const nextCh = idx + 1 < inner.length ? inner[idx + 1] : "";
+            if ((prevCh === " " || prevCh === "\t") && (nextCh === " " || nextCh === "\t" || nextCh === "")) {
+                topLevelPipeHasBothSpaces = true;
+            }
+            const afterSlice = inner.slice(idx + 1).trimStart();
+            if (/^[\u3400-\u9fff]/.test(afterSlice)) {
+                topLevelPipeTouchesCjk = true;
+            }
+        }
+    }
+
+    if (topLevelPipes === 0) return false;
+    if (topLevelPipeHasBothSpaces || topLevelPipeTouchesCjk) return true;
+    // Unbalanced single trailing `|` (e.g. tight cell `| $5|$O(n)$ |` -> inner `"5|"`)
+    if (topLevelPipes % 2 === 1 && /\|\s*$/.test(inner)) return true;
+    return false;
+}
+
+function collectTableLineIndices(lines: string[]): Set<number> {
+    const tableLines = new Set<number>();
+    let i = 0;
+    while (i < lines.length) {
+        if (
+            i + 1 < lines.length &&
+            (lines[i].includes("|") || lines[i + 1].includes("|")) &&
+            TABLE_DELIMITER_ROW_RE.test(lines[i + 1])
+        ) {
+            tableLines.add(i);
+            tableLines.add(i + 1);
+            let j = i + 2;
+            while (j < lines.length && lines[j].trim() !== "" && lines[j].includes("|")) {
+                tableLines.add(j);
+                j++;
+            }
+            i = j;
+            continue;
+        }
+        i++;
+    }
+    return tableLines;
+}
+
+export function polishInlineMathInLine(line: string, options?: { inTableRow?: boolean }): string {
+    const inTableRow = Boolean(options?.inTableRow);
+    // Walk character by character so inline code spans (`...`) and escaped \$ are never mangled.
     let result = "";
     let i = 0;
     while (i < line.length) {
@@ -407,27 +721,49 @@ function polishInlineMathInLine(line: string): string {
             result += line.slice(i);
             break;
         }
-        if (line.startsWith("\\(", i)) {
-            const closeIdx = line.indexOf("\\)", i + 2);
+        if (line.startsWith("\\(", i) && !isEscapedAt(line, i)) {
+            const closeIdx = findUnescapedDelimiter(line, "\\)", i + 2);
             if (closeIdx > i + 2) {
                 const inner = line.slice(i + 2, closeIdx);
-                result += `\\(${polishLatexForUnicodeFallback(inner)}\\)`;
+                result += `\\(${polishLatexForUnicodeFallback(inner, { escapeTablePipes: inTableRow })}\\)`;
                 i = closeIdx + 2;
                 continue;
             }
         }
-        if (line[i] === "$" && line[i + 1] !== "$" && !/^\$\s/.test(line.slice(i))) {
-            let closeIdx = i + 1;
-            while (closeIdx < line.length) {
-                if (line[closeIdx] === "$" && line[closeIdx - 1] !== "\\") {
-                    break;
+        if (line[i] === "$" && line[i + 1] === "$" && !isEscapedAt(line, i)) {
+            const closeIdx = findUnescapedDelimiter(line, "$$", i + 2);
+            if (closeIdx > i + 2) {
+                const inner = line.slice(i + 2, closeIdx);
+                if (!inner.includes("`")) {
+                    const polished = polishLatexForUnicodeFallback(inner, { escapeTablePipes: inTableRow });
+                    // If `$$...$$` starts at col 0-3 with trailing prose on the same line, emit `$...$` so
+                    // downstream block-math regexes (`^ {0,3}\$\$`) never misparse the line as an unclosed block.
+                    const atLeadingBlockCol = !inTableRow && /^ {0,3}$/.test(line.slice(0, i)) && line.slice(closeIdx + 2).trim().length > 0;
+                    result += atLeadingBlockCol ? `$${polished}$` : `$$${polished}$$`;
+                    i = closeIdx + 2;
+                    continue;
                 }
-                closeIdx++;
             }
-            if (closeIdx < line.length && closeIdx > i + 1) {
+        }
+        if (line[i] === "$" && line[i + 1] !== "$" && !isEscapedAt(line, i) && !/^\$\s/.test(line.slice(i))) {
+            const closeIdx = findUnescapedDelimiter(line, "$", i + 1);
+            if (closeIdx > i + 1) {
                 const inner = line.slice(i + 1, closeIdx);
-                if (!inner.includes("`") && !/\s$/.test(inner) && !/^\d/.test(line.slice(closeIdx + 1))) {
-                    result += `$${polishLatexForUnicodeFallback(inner)}$`;
+                if (isLikelyCurrencyPrefix(inner)) {
+                    // Escape bare currency `$5` when real inline math appears later on the same line
+                    // so downstream pi-tui never pairs `$5` with the opening `$` of `$x>0$`.
+                    result += hasLaterInlineDollarMath(line, closeIdx) ? "\\$" : "$";
+                    i++;
+                    continue;
+                }
+                const crossesTableCell = inTableRow && hasTableCellBoundaryPipe(inner);
+                if (
+                    !crossesTableCell &&
+                    !inner.includes("`") &&
+                    !/\s$/.test(inner) &&
+                    !/^\d/.test(line.slice(closeIdx + 1))
+                ) {
+                    result += `$${polishLatexForUnicodeFallback(inner, { escapeTablePipes: inTableRow })}$`;
                     i = closeIdx + 1;
                     continue;
                 }
@@ -474,6 +810,7 @@ export function parseTopLevelMathSegments(markdown: string): ParsedSegment[] {
     let inFence: { char: string; length: number } | null = null;
     let codeBuf: string[] = [];
     let inListOrQuoteContext = false;
+    let inTableContext = false;
 
     while (i < lines.length) {
         const line = lines[i];
@@ -497,6 +834,7 @@ export function parseTopLevelMathSegments(markdown: string): ParsedSegment[] {
             inFence = { char: fenceOpen[1][0], length: fenceOpen[1].length };
             codeBuf = [line];
             inListOrQuoteContext = false;
+            inTableContext = false;
             i++;
             continue;
         }
@@ -507,9 +845,22 @@ export function parseTopLevelMathSegments(markdown: string): ParsedSegment[] {
         if (trimmed === "") {
             textBuf.push(line);
             inListOrQuoteContext = false;
+            inTableContext = false;
             i++;
             continue;
         }
+
+        // Keep Markdown table rows strictly in text segments so tables are never broken by display-math blocks.
+        if (
+            (i + 1 < lines.length && (line.includes("|") || lines[i + 1].includes("|")) && TABLE_DELIMITER_ROW_RE.test(lines[i + 1])) ||
+            (inTableContext && line.includes("|"))
+        ) {
+            inTableContext = true;
+            textBuf.push(line);
+            i++;
+            continue;
+        }
+        inTableContext = false;
 
         // Track whether we are inside a blockquote or list item so we never inject Kitty image sequences
         // inside nested containers where pi-tui's Markdown wraps lines with wrapTextWithAnsi.
@@ -530,9 +881,9 @@ export function parseTopLevelMathSegments(markdown: string): ParsedSegment[] {
             continue;
         }
 
-        // Top-level non-list/non-quote line: check for display math delimiters
-        // A. Single-line `$$ ... $$`
-        const singleDollar = /^ {0,3}\$\$(.+?)\$\$[ \t]*$/.exec(line);
+        // Top-level non-list/non-quote/non-table line: check for display math delimiters
+        // A. Single-line `$$ ... $$` (tolerating optional trailing sentence punctuation such as Chinese `。` or `，`)
+        const singleDollar = /^ {0,3}\$\$((?:(?!\$\$).)+?)\$\$[ \t]*[。．.,;；，]?[ \t]*$/.exec(line);
         if (singleDollar && singleDollar[1].trim().length > 0) {
             flushText();
             segments.push({ kind: "displayMath", raw: line, latex: singleDollar[1].trim() });
@@ -540,8 +891,8 @@ export function parseTopLevelMathSegments(markdown: string): ParsedSegment[] {
             continue;
         }
 
-        // B. Single-line `\[ ... \]`
-        const singleBracket = /^ {0,3}\\\[(.+?)\\\][ \t]*$/.exec(line);
+        // B. Single-line `\[ ... \]` (tolerating optional trailing sentence punctuation)
+        const singleBracket = /^ {0,3}\\\[((?:(?!\\\]).)+?)\\\][ \t]*[。．.,;；，]?[ \t]*$/.exec(line);
         if (singleBracket && singleBracket[1].trim().length > 0) {
             flushText();
             segments.push({ kind: "displayMath", raw: line, latex: singleBracket[1].trim() });
@@ -549,14 +900,17 @@ export function parseTopLevelMathSegments(markdown: string): ParsedSegment[] {
             continue;
         }
 
-        // C. Multi-line `$$` ... `$$`
+        // C. Multi-line `$$` ... `$$` (never trigger if `$$` already closes on the same line, and never span tables/fences)
         const openDollar = /^ {0,3}\$\$[ \t]*(.*)$/.exec(line);
-        if (openDollar) {
+        if (openDollar && !openDollar[1].includes("$$")) {
             let endIdx = -1;
             const bodyLines: string[] = [];
             if (openDollar[1].trim().length > 0) bodyLines.push(openDollar[1]);
             for (let j = i + 1; j < lines.length; j++) {
-                const closeDollar = /^(.*?)\$\$[ \t]*$/.exec(lines[j]);
+                if (/^ {0,3}(`{3,}|~{3,})/.test(lines[j]) || TABLE_DELIMITER_ROW_RE.test(lines[j])) {
+                    break;
+                }
+                const closeDollar = /^(.*?)\$\$[ \t]*[。．.,;；，]?[ \t]*$/.exec(lines[j]);
                 if (closeDollar) {
                     if (closeDollar[1].trim().length > 0) bodyLines.push(closeDollar[1]);
                     endIdx = j;
@@ -576,14 +930,17 @@ export function parseTopLevelMathSegments(markdown: string): ParsedSegment[] {
             }
         }
 
-        // D. Multi-line `\[` ... `\]`
+        // D. Multi-line `\[` ... `\]` (never trigger if `\]` already closes on the same line, and never span tables/fences)
         const openBracket = /^ {0,3}\\\[[ \t]*(.*)$/.exec(line);
-        if (openBracket) {
+        if (openBracket && !openBracket[1].includes("\\]")) {
             let endIdx = -1;
             const bodyLines: string[] = [];
             if (openBracket[1].trim().length > 0) bodyLines.push(openBracket[1]);
             for (let j = i + 1; j < lines.length; j++) {
-                const closeBracket = /^(.*?)\\\][ \t]*$/.exec(lines[j]);
+                if (/^ {0,3}(`{3,}|~{3,})/.test(lines[j]) || TABLE_DELIMITER_ROW_RE.test(lines[j])) {
+                    break;
+                }
+                const closeBracket = /^(.*?)\\\][ \t]*[。．.,;；，]?[ \t]*$/.exec(lines[j]);
                 if (closeBracket) {
                     if (closeBracket[1].trim().length > 0) bodyLines.push(closeBracket[1]);
                     endIdx = j;
@@ -645,14 +1002,21 @@ export function transformAssistantMathMarkdown(markdown: string, options: Transf
     }
 
     const activeTheme: MathTheme = options.theme ?? getEffectiveMathTheme();
+    const renderMode = getEffectiveMathRenderMode();
+    const kittyAvail = renderMode === "image" && isKittyGraphicsAvailable();
+    const cellDims = kittyAvail ? getCellDimensions() : null;
+    const mdHash = createHash("sha1").update(markdown).digest("hex").slice(0, 16);
+    const transformCacheKey = `${activeTheme}|${renderMode}|${kittyAvail ? 1 : 0}|${options.isStreaming ? 1 : 0}|${options.availableWidth}|${cellDims ? `${cellDims.widthPx}x${cellDims.heightPx}` : "0"}|${markdown.length}|${mdHash}`;
+    const memoized = markdownTransformCache.get(transformCacheKey);
+    if (memoized !== undefined) {
+        return memoized;
+    }
+
     const segments = parseTopLevelMathSegments(markdown);
     const hasDisplayMath = segments.some((s) => s.kind === "displayMath");
-    const useKittyImages =
-        hasDisplayMath &&
-        getEffectiveMathRenderMode() === "image" &&
-        isKittyGraphicsAvailable();
+    const useKittyImages = hasDisplayMath && kittyAvail;
 
-    // Only spawn batch SVG->PNG rendering once streaming finishes so token streaming stays 0ms latency.
+    // Hydrate from disk cache first (0ms MathJax, 0 subprocesses); only spawn batch SVG->PNG once streaming finishes.
     if (useKittyImages && !options.isStreaming) {
         const uncached: Array<{ hash: string; latex: string }> = [];
         const seen = new Set<string>();
@@ -661,7 +1025,9 @@ export function transformAssistantMathMarkdown(markdown: string, options: Transf
             const h = hashLatex(seg.latex, activeTheme);
             if (!seen.has(h) && !formulaPngCache.has(h) && !failedFormulaCache.has(h)) {
                 seen.add(h);
-                uncached.push({ hash: h, latex: seg.latex });
+                if (!readFormulaFromDiskCache(h)) {
+                    uncached.push({ hash: h, latex: seg.latex });
+                }
             }
         }
         if (uncached.length > 0) {
@@ -671,6 +1037,7 @@ export function transformAssistantMathMarkdown(markdown: string, options: Transf
 
     const occurrenceByHash = new Map<string, number>();
     const outputParts: string[] = [];
+    let hadTransientMiss = false;
 
     for (const seg of segments) {
         if (seg.kind === "code") {
@@ -678,9 +1045,10 @@ export function transformAssistantMathMarkdown(markdown: string, options: Transf
             continue;
         }
         if (seg.kind === "text") {
-            const polished = seg.raw
-                .split("\n")
-                .map((line) => polishInlineMathInLine(line))
+            const rawLines = seg.raw.split("\n");
+            const tableLineSet = collectTableLineIndices(rawLines);
+            const polished = rawLines
+                .map((line, idx) => polishInlineMathInLine(line, { inTableRow: tableLineSet.has(idx) }))
                 .join("\n");
             outputParts.push(polished);
             continue;
@@ -692,15 +1060,17 @@ export function transformAssistantMathMarkdown(markdown: string, options: Transf
         const occ = occurrenceByHash.get(h) ?? 0;
         occurrenceByHash.set(h, occ + 1);
 
-        const cached = useKittyImages ? formulaPngCache.get(h) : undefined;
+        const cached = useKittyImages ? formulaPngCache.get(h) ?? readFormulaFromDiskCache(h) ?? undefined : undefined;
         if (cached) {
             const imageId = getStableImageId(h, occ);
-            const kittyBlock = buildKittyMarkdownBlock(cached, imageId, options.availableWidth);
+            const kittyBlock = buildKittyMarkdownBlock(h, occ, cached, imageId, options.availableWidth);
             if (kittyBlock) {
                 // Guarantee isolated top-level paragraph boundaries so adjacent prose never shares an image row.
                 outputParts.push(`\n${kittyBlock}\n`);
                 continue;
             }
+        } else if (useKittyImages && !options.isStreaming && !failedFormulaCache.has(h)) {
+            hadTransientMiss = true;
         }
 
         // Fallback (streaming or unicode mode or render error): polish LaTeX before pi-tui renders it.
@@ -708,5 +1078,14 @@ export function transformAssistantMathMarkdown(markdown: string, options: Transf
         outputParts.push(polishedFallback);
     }
 
-    return outputParts.join("\n");
+    const result = outputParts.join("\n");
+    if (!hadTransientMiss) {
+        markdownTransformCache.delete(transformCacheKey);
+        markdownTransformCache.set(transformCacheKey, result);
+        if (markdownTransformCache.size > MAX_MARKDOWN_TRANSFORM_CACHE) {
+            const oldest = markdownTransformCache.keys().next().value;
+            if (oldest !== undefined) markdownTransformCache.delete(oldest);
+        }
+    }
+    return result;
 }

@@ -8,14 +8,16 @@ import TerminalKit
 public final class SettingsWindowController: NSWindowController {
     private enum Section: Int, CaseIterable {
         case reader = 0
-        case agent = 1
-        case library = 2
+        case ai = 1
+        case agent = 2
+        case library = 3
 
         func title(isChinese: Bool) -> String {
             switch self {
             case .reader: return isChinese ? "阅读与常规" : "Reader & General"
+            case .ai: return isChinese ? "AI 与密钥" : "AI & API Key"
             case .agent: return isChinese ? "截图与终端" : "Capture & Terminal"
-            case .library: return isChinese ? "Zotero 与文献库" : "Zotero & Library"
+            case .library: return isChinese ? "文献库" : "Library"
             }
         }
     }
@@ -23,6 +25,8 @@ public final class SettingsWindowController: NSWindowController {
     private let preferences: AppPreferences
     private let libraryStore: PaperLibraryStore
     private let onRequestSyncZotero: (@escaping @MainActor (String) -> Void) -> Void
+    private let onRequestRestartAgent: (() -> Void)?
+    private let onRequestShowOnboarding: (() -> Void)?
 
     private let tabSegment = NSSegmentedControl()
     private let contentScrollView = NSScrollView()
@@ -47,6 +51,31 @@ public final class SettingsWindowController: NSWindowController {
     private let zoomSensitivitySlider = NSSlider()
     private let zoomSensitivityValueLabel = NSTextField(labelWithString: "1.00×")
     private let rightDragCompatSwitch = NSSwitch()
+
+    // AI & API Key controls
+    private let credentialModeSegment = NSSegmentedControl(
+        labels: ["Managed", "Global ~/.pi"],
+        trackingMode: .selectOne,
+        target: nil,
+        action: nil
+    )
+    private let aiProviderPopup = NSPopUpButton()
+    private let aiModelPopup = NSPopUpButton()
+    private let aiKeySecureField = NSSecureTextField()
+    private let aiKeyPlainField = NSTextField()
+    private let aiToggleKeyButton = NSButton()
+    private let aiSaveKeyButton = NSButton(title: "Save", target: nil, action: nil)
+    private let aiTestKeyButton = NSButton(title: "Test", target: nil, action: nil)
+    private let aiClearKeyButton = NSButton(title: "Clear", target: nil, action: nil)
+    private let aiGetKeyButton = NSButton(title: "Get Key", target: nil, action: nil)
+    private let aiTestSpinner = NSProgressIndicator()
+    private let aiKeyStatusLabel = NSTextField(labelWithString: "")
+    private let aiCustomBaseURLField = NSTextField()
+    private let runtimePrefPopup = NSPopUpButton()
+    private let runtimeStatusLabel = NSTextField(labelWithString: "")
+    private var isShowingPlainAIKey = false
+    private var aiValidationTask: Task<Void, Never>?
+    private var localFolderImportTask: Task<Void, Never>?
 
     // Capture & Terminal controls
     private let captureDPISegment = NSSegmentedControl(
@@ -102,11 +131,15 @@ public final class SettingsWindowController: NSWindowController {
     public init(
         preferences: AppPreferences = .shared,
         libraryStore: PaperLibraryStore,
-        onRequestSyncZotero: @escaping (@escaping @MainActor (String) -> Void) -> Void
+        onRequestSyncZotero: @escaping (@escaping @MainActor (String) -> Void) -> Void,
+        onRequestRestartAgent: (() -> Void)? = nil,
+        onRequestShowOnboarding: (() -> Void)? = nil
     ) {
         self.preferences = preferences
         self.libraryStore = libraryStore
         self.onRequestSyncZotero = onRequestSyncZotero
+        self.onRequestRestartAgent = onRequestRestartAgent
+        self.onRequestShowOnboarding = onRequestShowOnboarding
 
         let zh = preferences.languageMode.resolvedIsChinese
         let window = NSWindow(
@@ -169,6 +202,11 @@ public final class SettingsWindowController: NSWindowController {
         terminalFontSlider.widthAnchor.constraint(equalToConstant: 148).isActive = true
         terminalFontValueLabel.widthAnchor.constraint(equalToConstant: 48).isActive = true
 
+        aiProviderPopup.widthAnchor.constraint(greaterThanOrEqualToConstant: 210).isActive = true
+        aiModelPopup.widthAnchor.constraint(greaterThanOrEqualToConstant: 240).isActive = true
+        runtimePrefPopup.widthAnchor.constraint(greaterThanOrEqualToConstant: 220).isActive = true
+        aiToggleKeyButton.widthAnchor.constraint(equalToConstant: 30).isActive = true
+
         zoteroStatusDot.translatesAutoresizingMaskIntoConstraints = false
         zoteroStatusDot.wantsLayer = true
         zoteroStatusDot.layer?.cornerRadius = 3.5
@@ -214,7 +252,7 @@ public final class SettingsWindowController: NSWindowController {
         tabSegment.segmentStyle = .rounded
         for section in Section.allCases {
             tabSegment.setLabel(section.title(isChinese: zh), forSegment: section.rawValue)
-            tabSegment.setWidth(148, forSegment: section.rawValue)
+            tabSegment.setWidth(138, forSegment: section.rawValue)
         }
         tabSegment.target = self
         tabSegment.action = #selector(handleTabChanged)
@@ -283,6 +321,7 @@ public final class SettingsWindowController: NSWindowController {
         ])
 
         sectionViews[.reader] = buildReaderSection()
+        sectionViews[.ai] = buildAISection()
         sectionViews[.agent] = buildAgentSection()
         sectionViews[.library] = buildLibrarySection()
 
@@ -714,6 +753,270 @@ public final class SettingsWindowController: NSWindowController {
         return stack
     }
 
+    private func buildAISection() -> NSView {
+        let zh = isChinese
+
+        credentialModeSegment.segmentCount = AgentCredentialMode.allCases.count
+        credentialModeSegment.setLabel(
+            L10n.t("PaperTerm Managed", zh: "PaperTerm 独立配置", isChinese: zh),
+            forSegment: 0
+        )
+        credentialModeSegment.setLabel(
+            L10n.t("Global ~/.pi", zh: "全局 ~/.pi", isChinese: zh),
+            forSegment: 1
+        )
+        credentialModeSegment.target = self
+        credentialModeSegment.action = #selector(handleCredentialModeChanged)
+
+        aiProviderPopup.removeAllItems()
+        for provider in AgentProvider.allCases {
+            aiProviderPopup.addItem(withTitle: provider.displayName(isChinese: zh))
+        }
+        aiProviderPopup.target = self
+        aiProviderPopup.action = #selector(handleAIProviderChanged)
+
+        aiModelPopup.target = self
+        aiModelPopup.action = #selector(handleAIModelChanged)
+
+        aiKeySecureField.translatesAutoresizingMaskIntoConstraints = false
+        aiKeySecureField.bezelStyle = .roundedBezel
+        aiKeySecureField.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        aiKeySecureField.delegate = self
+
+        aiKeyPlainField.translatesAutoresizingMaskIntoConstraints = false
+        aiKeyPlainField.bezelStyle = .roundedBezel
+        aiKeyPlainField.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        aiKeyPlainField.isHidden = !isShowingPlainAIKey
+        aiKeySecureField.isHidden = isShowingPlainAIKey
+        aiKeyPlainField.delegate = self
+
+        aiToggleKeyButton.translatesAutoresizingMaskIntoConstraints = false
+        aiToggleKeyButton.bezelStyle = .rounded
+        aiToggleKeyButton.controlSize = .small
+        aiToggleKeyButton.image = NSImage(
+            systemSymbolName: isShowingPlainAIKey ? "eye.slash" : "eye",
+            accessibilityDescription: L10n.t("Show/Hide Key", zh: "显示/隐藏密钥", isChinese: zh)
+        )
+        aiToggleKeyButton.imagePosition = .imageOnly
+        aiToggleKeyButton.target = self
+        aiToggleKeyButton.action = #selector(handleAIToggleKeyVisibility)
+
+        let keyFieldHost = NSView()
+        keyFieldHost.translatesAutoresizingMaskIntoConstraints = false
+        keyFieldHost.addSubview(aiKeySecureField)
+        keyFieldHost.addSubview(aiKeyPlainField)
+        NSLayoutConstraint.activate([
+            aiKeySecureField.topAnchor.constraint(equalTo: keyFieldHost.topAnchor),
+            aiKeySecureField.bottomAnchor.constraint(equalTo: keyFieldHost.bottomAnchor),
+            aiKeySecureField.leadingAnchor.constraint(equalTo: keyFieldHost.leadingAnchor),
+            aiKeySecureField.trailingAnchor.constraint(equalTo: keyFieldHost.trailingAnchor),
+            aiKeyPlainField.topAnchor.constraint(equalTo: keyFieldHost.topAnchor),
+            aiKeyPlainField.bottomAnchor.constraint(equalTo: keyFieldHost.bottomAnchor),
+            aiKeyPlainField.leadingAnchor.constraint(equalTo: keyFieldHost.leadingAnchor),
+            aiKeyPlainField.trailingAnchor.constraint(equalTo: keyFieldHost.trailingAnchor),
+        ])
+
+        let keyInputRow = NSStackView(views: [keyFieldHost, aiToggleKeyButton])
+        keyInputRow.translatesAutoresizingMaskIntoConstraints = false
+        keyInputRow.orientation = .horizontal
+        keyInputRow.alignment = .centerY
+        keyInputRow.spacing = 6
+
+        aiSaveKeyButton.title = L10n.t("Save Key", zh: "保存密钥", isChinese: zh)
+        aiSaveKeyButton.bezelStyle = .rounded
+        aiSaveKeyButton.controlSize = .small
+        aiSaveKeyButton.target = self
+        aiSaveKeyButton.action = #selector(handleAISaveKey)
+
+        aiTestKeyButton.title = L10n.t("Test Connection", zh: "测试连接", isChinese: zh)
+        aiTestKeyButton.bezelStyle = .rounded
+        aiTestKeyButton.controlSize = .small
+        aiTestKeyButton.target = self
+        aiTestKeyButton.action = #selector(handleAITestConnection)
+
+        aiClearKeyButton.title = L10n.t("Clear", zh: "清除", isChinese: zh)
+        aiClearKeyButton.bezelStyle = .rounded
+        aiClearKeyButton.controlSize = .small
+        aiClearKeyButton.target = self
+        aiClearKeyButton.action = #selector(handleAIClearKey)
+
+        aiGetKeyButton.isBordered = false
+        aiGetKeyButton.font = .systemFont(ofSize: 11.5, weight: .medium)
+        aiGetKeyButton.contentTintColor = .controlAccentColor
+        aiGetKeyButton.target = self
+        aiGetKeyButton.action = #selector(handleAIOpenProviderConsole)
+
+        aiTestSpinner.translatesAutoresizingMaskIntoConstraints = false
+        aiTestSpinner.style = .spinning
+        aiTestSpinner.controlSize = .small
+        aiTestSpinner.isDisplayedWhenStopped = false
+
+        aiKeyStatusLabel.translatesAutoresizingMaskIntoConstraints = false
+        aiKeyStatusLabel.font = .systemFont(ofSize: 11)
+        aiKeyStatusLabel.textColor = .secondaryLabelColor
+        aiKeyStatusLabel.lineBreakMode = .byWordWrapping
+        aiKeyStatusLabel.maximumNumberOfLines = 2
+
+        let keyActionRow = NSStackView(views: [
+            aiSaveKeyButton, aiTestKeyButton, aiClearKeyButton, aiTestSpinner, aiGetKeyButton,
+        ])
+        keyActionRow.orientation = .horizontal
+        keyActionRow.alignment = .centerY
+        keyActionRow.spacing = 6
+
+        let keyRowTitle = NSTextField(
+            labelWithString: L10n.t(
+                "API Key (stored locally with 0600 permissions)", zh: "API 密钥（仅本机 0600 权限安全存储）", isChinese: zh)
+        )
+        keyRowTitle.font = .systemFont(ofSize: 13, weight: .medium)
+        keyRowTitle.textColor = NSColor(calibratedWhite: 0.12, alpha: 0.94)
+
+        let keyRowStack = NSStackView(views: [keyRowTitle, keyInputRow, keyActionRow, aiKeyStatusLabel])
+        keyRowStack.translatesAutoresizingMaskIntoConstraints = false
+        keyRowStack.orientation = .vertical
+        keyRowStack.alignment = .leading
+        keyRowStack.spacing = 6
+        let keyRowContainer = NSView()
+        keyRowContainer.translatesAutoresizingMaskIntoConstraints = false
+        keyRowContainer.addSubview(keyRowStack)
+        NSLayoutConstraint.activate([
+            keyRowStack.topAnchor.constraint(equalTo: keyRowContainer.topAnchor, constant: 11),
+            keyRowStack.bottomAnchor.constraint(equalTo: keyRowContainer.bottomAnchor, constant: -11),
+            keyRowStack.leadingAnchor.constraint(equalTo: keyRowContainer.leadingAnchor, constant: 14),
+            keyRowStack.trailingAnchor.constraint(equalTo: keyRowContainer.trailingAnchor, constant: -14),
+            keyInputRow.widthAnchor.constraint(equalTo: keyRowStack.widthAnchor),
+        ])
+
+        aiCustomBaseURLField.translatesAutoresizingMaskIntoConstraints = false
+        aiCustomBaseURLField.bezelStyle = .roundedBezel
+        aiCustomBaseURLField.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        aiCustomBaseURLField.target = self
+        aiCustomBaseURLField.action = #selector(handleAICustomBaseURLChanged)
+
+        let baseURLTitle = NSTextField(
+            labelWithString: L10n.t("Custom Base URL (Optional)", zh: "自定义接口地址（可选，留空用官方地址）", isChinese: zh)
+        )
+        baseURLTitle.font = .systemFont(ofSize: 13, weight: .medium)
+        baseURLTitle.textColor = NSColor(calibratedWhite: 0.12, alpha: 0.94)
+
+        let baseURLStack = NSStackView(views: [baseURLTitle, aiCustomBaseURLField])
+        baseURLStack.translatesAutoresizingMaskIntoConstraints = false
+        baseURLStack.orientation = .vertical
+        baseURLStack.alignment = .leading
+        baseURLStack.spacing = 5
+        let baseURLContainer = NSView()
+        baseURLContainer.translatesAutoresizingMaskIntoConstraints = false
+        baseURLContainer.addSubview(baseURLStack)
+        NSLayoutConstraint.activate([
+            baseURLStack.topAnchor.constraint(equalTo: baseURLContainer.topAnchor, constant: 11),
+            baseURLStack.bottomAnchor.constraint(equalTo: baseURLContainer.bottomAnchor, constant: -11),
+            baseURLStack.leadingAnchor.constraint(equalTo: baseURLContainer.leadingAnchor, constant: 14),
+            baseURLStack.trailingAnchor.constraint(equalTo: baseURLContainer.trailingAnchor, constant: -14),
+            aiCustomBaseURLField.widthAnchor.constraint(equalTo: baseURLStack.widthAnchor),
+        ])
+
+        let card1 = makeSettingsCard(rows: [
+            makeRow(
+                title: L10n.t("Configuration Mode", zh: "配置模式", isChinese: zh),
+                subtitle: L10n.t(
+                    "PaperTerm Managed keeps an isolated pi-agent config and never edits ~/.pi/agent/settings.json",
+                    zh: "独立配置使用隔离的 pi-agent 目录，绝不修改全局 ~/.pi/agent/settings.json",
+                    isChinese: zh
+                ),
+                control: credentialModeSegment
+            ),
+            makeRow(
+                title: L10n.t("Default AI Provider", zh: "默认模型服务商", isChinese: zh),
+                subtitle: L10n.t(
+                    "DeepSeek is recommended out of the box (vision crops + reasoning)",
+                    zh: "推荐默认 DeepSeek（支持图表公式识图与深度思考）",
+                    isChinese: zh
+                ),
+                control: aiProviderPopup
+            ),
+            makeRow(
+                title: L10n.t("Default Model", zh: "默认模型", isChinese: zh),
+                subtitle: L10n.t(
+                    "You can still switch models live inside pi with /model or Ctrl+P",
+                    zh: "进入终端后仍可随时用 /model 或 Ctrl+P 自由切换模型",
+                    isChinese: zh
+                ),
+                control: aiModelPopup
+            ),
+            keyRowContainer,
+            baseURLContainer,
+        ])
+
+        runtimePrefPopup.removeAllItems()
+        for pref in AgentRuntimePreference.allCases {
+            runtimePrefPopup.addItem(withTitle: pref.displayName(isChinese: zh))
+        }
+        runtimePrefPopup.target = self
+        runtimePrefPopup.action = #selector(handleRuntimePreferenceChanged)
+
+        runtimeStatusLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        runtimeStatusLabel.textColor = .secondaryLabelColor
+        runtimeStatusLabel.lineBreakMode = .byTruncatingMiddle
+
+        let restartAgentBtn = NSButton(
+            title: L10n.t("Apply & Restart Agent Tab", zh: "应用并重启 Agent 标签页", isChinese: zh),
+            target: self,
+            action: #selector(handleRestartAgent)
+        )
+        restartAgentBtn.bezelStyle = .rounded
+        restartAgentBtn.controlSize = .small
+
+        let onboardingBtn = NSButton(
+            title: L10n.t("Setup Assistant…", zh: "重新运行初始化向导…", isChinese: zh),
+            target: self,
+            action: #selector(handleReopenOnboarding)
+        )
+        onboardingBtn.bezelStyle = .rounded
+        onboardingBtn.controlSize = .small
+
+        let card2 = makeSettingsCard(rows: [
+            makeRow(
+                title: L10n.t("pi CLI Runtime", zh: "pi 运行时来源", isChinese: zh),
+                subtitleView: runtimeStatusLabel,
+                control: runtimePrefPopup
+            ),
+            makeRow(
+                title: L10n.t("Apply Changes to Open Agent", zh: "使新密钥立即生效", isChinese: zh),
+                subtitle: L10n.t(
+                    "Restarts open pi tabs with the updated provider, key, and runtime (keeps Shell tabs)",
+                    zh: "重启当前 pi 标签页以加载新密钥与配置（保留普通 Shell 标签页）",
+                    isChinese: zh
+                ),
+                control: restartAgentBtn
+            ),
+            makeRow(
+                title: L10n.t("First-Launch Setup Assistant", zh: "首次启动初始化向导", isChinese: zh),
+                subtitle: L10n.t(
+                    "Re-run the 3-step guided setup for appearance, DeepSeek API key, and library",
+                    zh: "重新打开 3 步初始化向导配置外观、DeepSeek 密钥与文献库",
+                    isChinese: zh
+                ),
+                control: onboardingBtn
+            ),
+        ])
+
+        let stack = NSStackView(views: [
+            makeSectionHeader(L10n.t("Provider & API Key", zh: "模型服务商与密钥", isChinese: zh)),
+            card1,
+            makeSectionHeader(L10n.t("Runtime & Setup", zh: "内置运行时与引导", isChinese: zh)),
+            card2,
+        ])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.setCustomSpacing(16, after: card1)
+        NSLayoutConstraint.activate([
+            card1.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            card2.widthAnchor.constraint(equalTo: stack.widthAnchor),
+        ])
+        return stack
+    }
+
     private func buildLibrarySection() -> NSView {
         let zh = isChinese
 
@@ -728,6 +1031,14 @@ public final class SettingsWindowController: NSWindowController {
         statusRow.orientation = .horizontal
         statusRow.alignment = .centerY
         statusRow.spacing = 6
+
+        let detectZoteroBtn = NSButton(
+            title: L10n.t("Auto-Detect", zh: "自动检测", isChinese: zh),
+            target: self,
+            action: #selector(handleAutoDetectZotero)
+        )
+        detectZoteroBtn.bezelStyle = .rounded
+        detectZoteroBtn.controlSize = .small
 
         let chooseZoteroBtn = NSButton(
             title: L10n.t("Choose Folder…", zh: "选择目录…", isChinese: zh),
@@ -745,7 +1056,7 @@ public final class SettingsWindowController: NSWindowController {
         resetZoteroBtn.bezelStyle = .rounded
         resetZoteroBtn.controlSize = .small
 
-        let zoteroButtons = NSStackView(views: [chooseZoteroBtn, resetZoteroBtn])
+        let zoteroButtons = NSStackView(views: [detectZoteroBtn, chooseZoteroBtn, resetZoteroBtn])
         zoteroButtons.orientation = .horizontal
         zoteroButtons.spacing = 6
 
@@ -765,13 +1076,30 @@ public final class SettingsWindowController: NSWindowController {
         libraryStatsLabel.lineBreakMode = .byWordWrapping
         libraryStatsLabel.maximumNumberOfLines = 2
 
-        syncNowButton.title = L10n.t("Sync Now", zh: "立即同步", isChinese: zh)
+        syncNowButton.title = L10n.t("Sync Zotero", zh: "同步 Zotero", isChinese: zh)
         syncNowButton.target = self
         syncNowButton.action = #selector(handleSyncNow)
         syncNowButton.bezelStyle = .rounded
         syncNowButton.controlSize = .small
 
+        let importLocalBtn = NSButton(
+            title: L10n.t("Import Folder…", zh: "导入文件夹…", isChinese: zh),
+            target: self,
+            action: #selector(handleImportLocalFolder)
+        )
+        importLocalBtn.bezelStyle = .rounded
+        importLocalBtn.controlSize = .small
+
         let card = makeSettingsCard(rows: [
+            makeRow(
+                title: L10n.t("Import Local PDF Folder (No Zotero Needed)", zh: "导入本地论文文件夹（无需 Zotero）", isChinese: zh),
+                subtitle: L10n.t(
+                    "Scan any folder of PDFs into your local searchable library (⌘P)",
+                    zh: "扫描本地任意文件夹中的 PDF 加入可检索文献库（⌘P 随时打开）",
+                    isChinese: zh
+                ),
+                control: importLocalBtn
+            ),
             zoteroDirRow,
             makeRow(
                 title: L10n.t("Auto-Sync Zotero on Launch", zh: "启动时自动同步 Zotero", isChinese: zh),
@@ -790,7 +1118,7 @@ public final class SettingsWindowController: NSWindowController {
         ])
 
         let stack = NSStackView(views: [
-            makeSectionHeader(L10n.t("Zotero Library Connection", zh: "Zotero 文献库连接", isChinese: zh)),
+            makeSectionHeader(L10n.t("Local Papers & Zotero Connection", zh: "本地论文与 Zotero 连接", isChinese: zh)),
             card,
         ])
         stack.orientation = .vertical
@@ -850,6 +1178,7 @@ public final class SettingsWindowController: NSWindowController {
             agentReadingModePopup.selectItem(at: idx)
         }
         autoSwitchVisionSwitch.state = preferences.autoSwitchVisionForFigures ? .on : .off
+        syncAIControlsFromPreferences()
         if let idx = TerminalAppearanceMode.allCases.firstIndex(of: preferences.terminalAppearance) {
             terminalAppearanceSegment.selectedSegment = idx
         }
@@ -1052,10 +1381,17 @@ public final class SettingsWindowController: NSWindowController {
         primaryMenu.addItem(defaultPrimaryItem)
 
         let monoFamilies = TerminalFontConfigurationBuilder.preferredMonospaceFontFamilies()
+        let isLXGWBundled = AppPreferences.isLXGWFontBundledInApp
         if !monoFamilies.isEmpty {
             primaryMenu.addItem(.separator())
             for family in monoFamilies {
-                let item = NSMenuItem(title: family, action: nil, keyEquivalent: "")
+                let displayTitle: String
+                if isLXGWBundled && family == AppPreferences.bundledLXGWFontFamily {
+                    displayTitle = L10n.t("\(family) (Bundled)", zh: "\(family)（内置）", isChinese: zh)
+                } else {
+                    displayTitle = family
+                }
+                let item = NSMenuItem(title: displayTitle, action: nil, keyEquivalent: "")
                 item.representedObject = family
                 primaryMenu.addItem(item)
             }
@@ -1467,6 +1803,341 @@ public final class SettingsWindowController: NSWindowController {
         preferences.customAgentWorkspacePath = nil
     }
 
+    @objc private func handleAutoDetectZotero() {
+        let zh = isChinese
+        if let detected = ZoteroDataDirectoryDetector.detect() {
+            if detected.source == .defaultHomeDirectory {
+                preferences.customZoteroDirectoryPath = nil
+            } else {
+                preferences.customZoteroDirectoryPath = detected.directoryURL.path
+            }
+            preferences.autoSyncZoteroOnLaunch = true
+            refreshLibraryStatus()
+            libraryStatsLabel.stringValue = L10n.t(
+                "Detected Zotero at \(Self.abbreviateHomePath(detected.directoryURL.path))",
+                zh: "已自动检测到 Zotero：\(Self.abbreviateHomePath(detected.directoryURL.path))",
+                isChinese: zh
+            )
+        } else {
+            refreshZoteroFileStatus()
+            libraryStatsLabel.stringValue = L10n.t(
+                "No Zotero database found automatically — click Choose Folder… or import local PDFs.",
+                zh: "未自动检测到 Zotero 数据库 — 可手动选择目录，或直接导入本地 PDF。",
+                isChinese: zh
+            )
+        }
+    }
+
+    @objc private func handleImportLocalFolder() {
+        presentDirectoryPicker(
+            title: L10n.t("Import Local PDF Folder", zh: "导入本地 PDF 文件夹", isChinese: isChinese),
+            initialURL: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents")
+        ) { [weak self] folderURL in
+            guard let self else { return }
+            self.localFolderImportTask?.cancel()
+            let store = self.libraryStore
+            self.libraryStatsLabel.stringValue = L10n.t(
+                "Scanning folder for PDFs…",
+                zh: "正在扫描文件夹中的 PDF…",
+                isChinese: self.isChinese
+            )
+            self.localFolderImportTask = Task { [weak self] in
+                let summary = await Task.detached(priority: .userInitiated) {
+                    try? PaperPageIndexer.importLocalFolder(at: folderURL, into: store)
+                }.value
+                guard !Task.isCancelled, let self else { return }
+                if let summary {
+                    self.libraryStatsLabel.stringValue = L10n.t(
+                        "Imported \(summary.newlyAddedCount) new PDFs (\(summary.scannedPDFCount) found).",
+                        zh: "已导入 \(summary.newlyAddedCount) 篇新 PDF（共发现 \(summary.scannedPDFCount) 篇）。",
+                        isChinese: self.isChinese
+                    )
+                } else {
+                    self.refreshLibraryStatus()
+                }
+            }
+        }
+    }
+
+    // MARK: - AI & API Key Sync / Actions
+
+    private func syncAIControlsFromPreferences() {
+        let zh = isChinese
+        if let idx = AgentCredentialMode.allCases.firstIndex(of: preferences.agentCredentialMode) {
+            credentialModeSegment.selectedSegment = idx
+        }
+        let provider = preferences.agentProvider
+        if let idx = AgentProvider.allCases.firstIndex(of: provider) {
+            aiProviderPopup.selectItem(at: idx)
+        }
+        rebuildAIModelPopup(for: provider)
+
+        let savedKey = preferences.apiKey(for: provider) ?? ""
+        aiKeySecureField.stringValue = savedKey
+        aiKeyPlainField.stringValue = savedKey
+        aiKeySecureField.placeholderString = provider.apiKeyPlaceholder
+        aiKeyPlainField.placeholderString = provider.apiKeyPlaceholder
+        aiGetKeyButton.title = L10n.t(
+            "Get \(provider.shortName()) Key ↗",
+            zh: "获取 \(provider.shortName()) 密钥 ↗",
+            isChinese: zh
+        )
+        aiCustomBaseURLField.stringValue = preferences.agentCustomBaseURL ?? ""
+        aiCustomBaseURLField.placeholderString = provider.defaultBaseURL
+
+        let isManaged = (preferences.agentCredentialMode == .paperTermManaged)
+        aiProviderPopup.isEnabled = isManaged
+        aiModelPopup.isEnabled = isManaged
+        aiKeySecureField.isEnabled = isManaged
+        aiKeyPlainField.isEnabled = isManaged
+        aiToggleKeyButton.isEnabled = isManaged
+        aiSaveKeyButton.isEnabled = isManaged
+        aiTestKeyButton.isEnabled = isManaged
+        aiClearKeyButton.isEnabled = isManaged
+        aiCustomBaseURLField.isEnabled = isManaged
+
+        if !isManaged {
+            let summary = AgentGlobalPiDetector.detect()
+            aiKeyStatusLabel.textColor = summary.hasAnyGlobalConfiguration ? .systemGreen : .systemOrange
+            aiKeyStatusLabel.stringValue =
+                summary.hasAnyGlobalConfiguration
+                ? L10n.t(
+                    "Using existing global ~/.pi configuration",
+                    zh: "当前沿用本机全局 ~/.pi 配置与环境变量",
+                    isChinese: zh
+                )
+                : L10n.t(
+                    "Global ~/.pi auth not detected — switch to PaperTerm Managed to enter a DeepSeek API key",
+                    zh: "未检测到全局 ~/.pi 认证 — 建议切换回「PaperTerm 独立配置」填写 DeepSeek 密钥",
+                    isChinese: zh
+                )
+        } else if !savedKey.isEmpty {
+            aiKeyStatusLabel.textColor = .systemGreen
+            aiKeyStatusLabel.stringValue = L10n.t(
+                "Saved \(provider.shortName()) key: \(AgentCredentialStore.maskedPreview(for: savedKey))",
+                zh: "已保存 \(provider.shortName()) 密钥：\(AgentCredentialStore.maskedPreview(for: savedKey))",
+                isChinese: zh
+            )
+        } else {
+            aiKeyStatusLabel.textColor = .systemOrange
+            aiKeyStatusLabel.stringValue = L10n.t(
+                "No \(provider.shortName()) API key configured yet",
+                zh: "尚未配置 \(provider.shortName()) API 密钥",
+                isChinese: zh
+            )
+        }
+
+        if let idx = AgentRuntimePreference.allCases.firstIndex(of: preferences.agentRuntimePreference) {
+            runtimePrefPopup.selectItem(at: idx)
+        }
+        refreshRuntimeStatusLabel()
+    }
+
+    private func rebuildAIModelPopup(for provider: AgentProvider) {
+        let zh = isChinese
+        aiModelPopup.removeAllItems()
+        let presets = provider.recommendedModels
+        for preset in presets {
+            let item = NSMenuItem(title: preset.displayTitle(isChinese: zh), action: nil, keyEquivalent: "")
+            item.representedObject = preset.id
+            aiModelPopup.menu?.addItem(item)
+        }
+        let activeModel = preferences.effectiveAgentModelID
+        if let idx = presets.firstIndex(where: { $0.id == activeModel }) {
+            aiModelPopup.selectItem(at: idx)
+        } else {
+            let customItem = NSMenuItem(title: activeModel, action: nil, keyEquivalent: "")
+            customItem.representedObject = activeModel
+            aiModelPopup.menu?.addItem(customItem)
+            aiModelPopup.select(customItem)
+        }
+    }
+
+    private func refreshRuntimeStatusLabel() {
+        let zh = isChinese
+        if let bundled = AgentLauncher.findBundledPiBinary() {
+            if preferences.agentRuntimePreference == .bundledPreferred {
+                runtimeStatusLabel.stringValue = L10n.t(
+                    "Active: Bundled standalone Node + pi (zero dependencies)",
+                    zh: "当前：内置独立 Node + pi 运行时（零依赖开箱即用）",
+                    isChinese: zh
+                )
+                runtimeStatusLabel.toolTip = bundled
+            } else if let resolved = AgentLauncher.findPiBinaryCached(preference: .systemPreferred) {
+                runtimeStatusLabel.stringValue = L10n.t(
+                    "Active: \(Self.abbreviateHomePath(resolved))",
+                    zh: "当前：\(Self.abbreviateHomePath(resolved))",
+                    isChinese: zh
+                )
+                runtimeStatusLabel.toolTip = resolved
+            } else {
+                runtimeStatusLabel.stringValue = L10n.t(
+                    "Fallback: Bundled standalone runtime",
+                    zh: "回退：内置独立运行时",
+                    isChinese: zh
+                )
+                runtimeStatusLabel.toolTip = bundled
+            }
+        } else if let resolved = AgentLauncher.findPiBinaryCached(preference: preferences.agentRuntimePreference) {
+            runtimeStatusLabel.stringValue = L10n.t(
+                "Active (system): \(Self.abbreviateHomePath(resolved))",
+                zh: "当前（系统）：\(Self.abbreviateHomePath(resolved))",
+                isChinese: zh
+            )
+            runtimeStatusLabel.toolTip = resolved
+        } else {
+            runtimeStatusLabel.stringValue = L10n.t(
+                "No pi binary found — will open login shell",
+                zh: "未找到 pi 可执行文件 — 将回退至普通 Shell",
+                isChinese: zh
+            )
+        }
+    }
+
+    private func currentTypedAIKey() -> String {
+        let raw = isShowingPlainAIKey ? aiKeyPlainField.stringValue : aiKeySecureField.stringValue
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    @objc private func handleCredentialModeChanged() {
+        guard !isSyncingControls else { return }
+        let idx = credentialModeSegment.selectedSegment
+        guard idx >= 0, idx < AgentCredentialMode.allCases.count else { return }
+        mutatePreferences {
+            preferences.agentCredentialMode = AgentCredentialMode.allCases[idx]
+        }
+        syncAIControlsFromPreferences()
+    }
+
+    @objc private func handleAIProviderChanged() {
+        guard !isSyncingControls else { return }
+        let idx = aiProviderPopup.indexOfSelectedItem
+        guard idx >= 0, idx < AgentProvider.allCases.count else { return }
+        mutatePreferences {
+            preferences.agentProvider = AgentProvider.allCases[idx]
+        }
+        syncAIControlsFromPreferences()
+    }
+
+    @objc private func handleAIModelChanged() {
+        guard !isSyncingControls else { return }
+        let modelID = aiModelPopup.selectedItem?.representedObject as? String
+        mutatePreferences {
+            preferences.agentModelID = modelID
+        }
+    }
+
+    @objc private func handleAIToggleKeyVisibility() {
+        let current = currentTypedAIKey()
+        isShowingPlainAIKey.toggle()
+        aiKeySecureField.stringValue = current
+        aiKeyPlainField.stringValue = current
+        aiKeySecureField.isHidden = isShowingPlainAIKey
+        aiKeyPlainField.isHidden = !isShowingPlainAIKey
+        aiToggleKeyButton.image = NSImage(
+            systemSymbolName: isShowingPlainAIKey ? "eye.slash" : "eye",
+            accessibilityDescription: nil
+        )
+    }
+
+    @objc private func handleAISaveKey() {
+        let provider = preferences.agentProvider
+        let key = currentTypedAIKey()
+        mutatePreferences {
+            preferences.agentCustomBaseURL = aiCustomBaseURLField.stringValue
+            try? preferences.saveAPIKey(key, for: provider)
+        }
+        syncAIControlsFromPreferences()
+        if !key.isEmpty {
+            aiKeyStatusLabel.textColor = .systemGreen
+            aiKeyStatusLabel.stringValue = L10n.t(
+                "Saved \(provider.shortName()) key · click “Apply & Restart Agent Tab” to reload active tabs",
+                zh: "已保存 \(provider.shortName()) 密钥 · 点击「应用并重启 Agent 标签页」即可生效",
+                isChinese: isChinese
+            )
+        }
+    }
+
+    @objc private func handleAIClearKey() {
+        let provider = preferences.agentProvider
+        mutatePreferences {
+            try? preferences.deleteAPIKey(for: provider)
+        }
+        aiKeySecureField.stringValue = ""
+        aiKeyPlainField.stringValue = ""
+        syncAIControlsFromPreferences()
+    }
+
+    @objc private func handleAITestConnection() {
+        aiValidationTask?.cancel()
+        let provider = preferences.agentProvider
+        let key = currentTypedAIKey()
+        let baseURL = aiCustomBaseURLField.stringValue
+        let zh = isChinese
+
+        aiTestKeyButton.isEnabled = false
+        aiTestSpinner.startAnimation(nil)
+        aiKeyStatusLabel.textColor = .secondaryLabelColor
+        aiKeyStatusLabel.stringValue = L10n.t(
+            "Testing \(provider.shortName()) connection…",
+            zh: "正在验证 \(provider.shortName()) 连接…",
+            isChinese: zh
+        )
+
+        aiValidationTask = Task { [weak self] in
+            let result = await AgentProviderValidator.validate(
+                provider: provider,
+                apiKey: key,
+                customBaseURL: baseURL
+            )
+            guard !Task.isCancelled, let self else { return }
+            self.aiTestKeyButton.isEnabled = true
+            self.aiTestSpinner.stopAnimation(nil)
+            self.aiKeyStatusLabel.textColor = result.isSuccess ? .systemGreen : .systemRed
+            self.aiKeyStatusLabel.stringValue = result.displayMessage(
+                provider: provider,
+                isChinese: self.isChinese
+            )
+            if result.isSuccess && !key.isEmpty {
+                self.mutatePreferences {
+                    self.preferences.agentCustomBaseURL = baseURL
+                    try? self.preferences.saveAPIKey(key, for: provider)
+                }
+            }
+        }
+    }
+
+    @objc private func handleAIOpenProviderConsole() {
+        NSWorkspace.shared.open(preferences.agentProvider.consoleURL)
+    }
+
+    @objc private func handleAICustomBaseURLChanged() {
+        guard !isSyncingControls else { return }
+        mutatePreferences {
+            preferences.agentCustomBaseURL = aiCustomBaseURLField.stringValue
+        }
+    }
+
+    @objc private func handleRuntimePreferenceChanged() {
+        guard !isSyncingControls else { return }
+        let idx = runtimePrefPopup.indexOfSelectedItem
+        guard idx >= 0, idx < AgentRuntimePreference.allCases.count else { return }
+        mutatePreferences {
+            preferences.agentRuntimePreference = AgentRuntimePreference.allCases[idx]
+        }
+        refreshRuntimeStatusLabel()
+    }
+
+    @objc private func handleRestartAgent() {
+        handleAISaveKey()
+        onRequestRestartAgent?()
+    }
+
+    @objc private func handleReopenOnboarding() {
+        window?.close()
+        onRequestShowOnboarding?()
+    }
+
     @objc private func handleChooseZoteroDir() {
         presentDirectoryPicker(
             title: L10n.t(
@@ -1690,4 +2361,15 @@ public final class SettingsWindowController: NSWindowController {
 @MainActor
 private final class SettingsFlippedView: NSView {
     override var isFlipped: Bool { true }
+}
+
+extension SettingsWindowController: NSTextFieldDelegate {
+    public func controlTextDidChange(_ obj: Notification) {
+        guard let field = obj.object as? NSTextField else { return }
+        if field === aiKeySecureField {
+            aiKeyPlainField.stringValue = aiKeySecureField.stringValue
+        } else if field === aiKeyPlainField {
+            aiKeySecureField.stringValue = aiKeyPlainField.stringValue
+        }
+    }
 }

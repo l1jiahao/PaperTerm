@@ -92,13 +92,16 @@ public final class ZoteroSQLiteSnapshotSource: PaperLibrarySource, @unchecked Se
         }
 
         var db: OpaquePointer?
-        let rc = sqlite3_open_v2(copiedDB.path, &db, SQLITE_OPEN_READONLY, nil)
+        // Open the isolated temporary snapshot read-write with `query_only=ON` rather than `SQLITE_OPEN_READONLY`:
+        // on macOS SQLite 3.54+, `SQLITE_OPEN_READONLY` can fail with SQLITE_CANTOPEN (14) on WAL DBs when `-shm` is absent.
+        let rc = sqlite3_open_v2(copiedDB.path, &db, SQLITE_OPEN_READWRITE, nil)
         guard rc == SQLITE_OK, let db else {
             let msg = db.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "sqlite3_open_v2 failed (\(rc))"
             if let db { sqlite3_close(db) }
             throw PaperLibraryError.zoteroUnavailable(msg)
         }
         defer { sqlite3_close_v2(db) }
+        _ = sqlite3_exec(db, "PRAGMA query_only=ON;", nil, nil, nil)
 
         return try extractPapers(from: db)
     }
@@ -363,6 +366,159 @@ public final class ZoteroSQLiteSnapshotSource: PaperLibrarySource, @unchecked Se
             .replacingOccurrences(of: "&nbsp;", with: " ")
             .replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// Discovered Zotero data directory candidate containing a readable `zotero.sqlite`.
+public struct DetectedZoteroDirectory: Sendable, Equatable {
+    public let directoryURL: URL
+    public let sqliteURL: URL
+    public let source: DiscoverySource
+
+    public enum DiscoverySource: String, Sendable, Equatable {
+        case configuredCustom
+        case defaultHomeDirectory
+        case zoteroProfilePrefs
+    }
+
+    public init(directoryURL: URL, sqliteURL: URL, source: DiscoverySource) {
+        self.directoryURL = directoryURL
+        self.sqliteURL = sqliteURL
+        self.source = source
+    }
+}
+
+/// Non-mutating auto-detector for local Zotero installations, covering both default `~/Zotero`
+/// and custom cloud/external folders configured in `Zotero/Profiles/*/prefs.js`.
+public enum ZoteroDataDirectoryDetector {
+    public static func detect(
+        configuredCustomPath: String? = nil,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> DetectedZoteroDirectory? {
+        let fm = FileManager.default
+
+        if let custom = configuredCustomPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !custom.isEmpty
+        {
+            let expanded = (custom as NSString).expandingTildeInPath
+            let dir = URL(fileURLWithPath: expanded, isDirectory: true)
+            let sqlite = dir.appendingPathComponent("zotero.sqlite", isDirectory: false)
+            if fm.isReadableFile(atPath: sqlite.path) {
+                return DetectedZoteroDirectory(
+                    directoryURL: dir,
+                    sqliteURL: sqlite,
+                    source: .configuredCustom
+                )
+            }
+        }
+
+        let defaultDir = homeDirectory.appendingPathComponent("Zotero", isDirectory: true)
+        let defaultSQLite = defaultDir.appendingPathComponent("zotero.sqlite", isDirectory: false)
+        if fm.isReadableFile(atPath: defaultSQLite.path) {
+            return DetectedZoteroDirectory(
+                directoryURL: defaultDir,
+                sqliteURL: defaultSQLite,
+                source: .defaultHomeDirectory
+            )
+        }
+
+        let profilesRoot =
+            homeDirectory
+            .appendingPathComponent("Library/Application Support/Zotero/Profiles", isDirectory: true)
+        if let profileDir = findDataDirectoryFromProfiles(at: profilesRoot, homeDirectory: homeDirectory) {
+            let sqlite = profileDir.appendingPathComponent("zotero.sqlite", isDirectory: false)
+            if fm.isReadableFile(atPath: sqlite.path) {
+                return DetectedZoteroDirectory(
+                    directoryURL: profileDir,
+                    sqliteURL: sqlite,
+                    source: .zoteroProfilePrefs
+                )
+            }
+        }
+
+        return nil
+    }
+
+    /// Scans `Profiles/*/prefs.js` for `user_pref("extensions.zotero.dataDir", "...");`.
+    internal static func findDataDirectoryFromProfiles(at profilesRoot: URL, homeDirectory: URL) -> URL? {
+        let fm = FileManager.default
+        guard
+            let entries = try? fm.contentsOfDirectory(
+                at: profilesRoot,
+                includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            )
+        else {
+            return nil
+        }
+
+        // Prefer the most recently modified Zotero profile first.
+        let sorted = entries.sorted { lhs, rhs in
+            let lDate =
+                (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+                ?? .distantPast
+            let rDate =
+                (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+                ?? .distantPast
+            return lDate > rDate
+        }
+
+        for profileDir in sorted {
+            let prefsURL = profileDir.appendingPathComponent("prefs.js", isDirectory: false)
+            guard let content = try? String(contentsOf: prefsURL, encoding: .utf8),
+                let rawPath = parseCustomDataDir(fromPrefsJS: content)
+            else {
+                continue
+            }
+            let resolvedPath: String
+            if rawPath.hasPrefix("~") {
+                let suffix = String(rawPath.dropFirst())
+                resolvedPath = homeDirectory.path + suffix
+            } else {
+                resolvedPath = rawPath
+            }
+            let candidate = URL(fileURLWithPath: resolvedPath, isDirectory: true)
+            let sqlite = candidate.appendingPathComponent("zotero.sqlite", isDirectory: false)
+            if fm.isReadableFile(atPath: sqlite.path) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    /// Parses `user_pref("extensions.zotero.dataDir", "<path>");` (respecting `useDataDir` when explicitly disabled).
+    public static func parseCustomDataDir(fromPrefsJS content: String) -> String? {
+        let useDirPattern = #"user_pref\(\s*"extensions\.zotero\.useDataDir"\s*,\s*(true|false)\s*\)\s*;"#
+        if let useMatch = content.range(of: useDirPattern, options: .regularExpression) {
+            if content[useMatch].contains("false") {
+                return nil
+            }
+        }
+
+        let pattern = #"user_pref\(\s*"extensions\.zotero\.dataDir"\s*,\s*"((?:\\.|[^"\\])*)"\s*\)\s*;"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else {
+            return nil
+        }
+        let nsRange = NSRange(content.startIndex..<content.endIndex, in: content)
+        let matches = regex.matches(in: content, range: nsRange)
+        // Last declaration wins in Firefox/Zotero prefs.js.
+        guard let last = matches.last,
+            last.numberOfRanges >= 2,
+            let pathRange = Range(last.range(at: 1), in: content)
+        else {
+            return nil
+        }
+        let escaped = String(content[pathRange])
+        // Decode JSON string escapes (`\\`, `\"`, `\uXXXX`) safely.
+        if let jsonData = "\"\(escaped)\"".data(using: .utf8),
+            let decoded = try? JSONDecoder().decode(String.self, from: jsonData)
+        {
+            let trimmed = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        let fallback = escaped.replacingOccurrences(of: "\\\\", with: "\\")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return fallback.isEmpty ? nil : fallback
     }
 }
 

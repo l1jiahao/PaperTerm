@@ -39,7 +39,7 @@ jobs:
 
       - name: Validate plist and entitlements templates
         run: |
-          for plist in Resources/Info.plist.template Resources/PaperTerm.release.entitlements; do
+          for plist in Resources/Info.plist.template Resources/PaperTerm.release.entitlements Resources/PaperTerm.node.entitlements; do
             if [[ -f "$plist" ]]; then
               plutil -lint "$plist"
             fi
@@ -76,6 +76,14 @@ jobs:
           restore-keys: |
             swiftpm-${{ runner.arch }}-
 
+      - name: Cache bundled fonts & runtime (.vendor/fonts, .vendor/runtime)
+        uses: actions/cache@v4
+        with:
+          path: |
+            .vendor/fonts
+            .vendor/runtime
+          key: assets-${{ runner.arch }}-${{ hashFiles('scripts/bundle-fonts.sh', 'scripts/bundle-runtime.sh') }}
+
       - name: Build MuPDF 1.28.7 static archive & prune build intermediates
         run: |
           ./scripts/build-mupdf.sh
@@ -86,18 +94,10 @@ jobs:
         run: ./scripts/test.sh
 
       - name: Build and verify PaperTerm.app bundle
-        run: PAPER_TERM_BUNDLE_ONLY=1 ./scripts/run.sh
-
-      - name: Setup Node.js 22 for pi extension verification
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Install pinned @earendil-works/pi-coding-agent
         run: |
-          npm install -g "@earendil-works/pi-coding-agent@${PI_AGENT_VERSION}"
-          command -v pi
-          pi --version
+          PAPER_TERM_BUNDLE_ONLY=1 ./scripts/run.sh
+          rm -rf .vendor/cache
 
       - name: Verify pi extension, static guards & headless MuPDF rendering
-        run: ./scripts/verify-extension.sh
+        run: |
+          PATH="${PWD}/PaperTerm.app/Contents/Resources/Runtime/bin:${PATH}" ./scripts/verify-extension.sh

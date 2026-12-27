@@ -90,6 +90,14 @@ jobs:
           restore-keys: |
             swiftpm-${{ runner.arch }}-
 
+      - name: Cache bundled fonts & runtime (.vendor/fonts, .vendor/runtime)
+        uses: actions/cache@v4
+        with:
+          path: |
+            .vendor/fonts
+            .vendor/runtime
+          key: assets-${{ runner.arch }}-${{ hashFiles('scripts/bundle-fonts.sh', 'scripts/bundle-runtime.sh') }}
+
       - name: Build MuPDF static archive & prune build intermediates
         run: |
           ./scripts/build-mupdf.sh
@@ -186,22 +194,16 @@ jobs:
             --version "${{ steps.meta.outputs.version }}" \
             --build "${{ steps.meta.outputs.build_number }}" \
             --output-dir dist
+          rm -rf .vendor/cache
 
           ls -lh dist/
           (cd dist && shasum -a 256 -c SHA256SUMS.txt)
 
-      - name: Setup Node.js 22 & verify bundled pi extension
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
       - name: Run extension, bundle parity & release binary render verification
         run: |
-          npm install -g "@earendil-works/pi-coding-agent@${PI_AGENT_VERSION}"
-          command -v pi
           ln -s "${PWD}/dist/PaperTerm.app" "${PWD}/PaperTerm.app"
           trap 'rm -f "${PWD}/PaperTerm.app"' EXIT
-          ./scripts/verify-extension.sh
+          PATH="${PWD}/dist/PaperTerm.app/Contents/Resources/Runtime/bin:${PATH}" ./scripts/verify-extension.sh
 
       - name: Generate release notes
         env:
@@ -241,11 +243,10 @@ jobs:
             fi
 
             echo ""
-            echo "### Quickstart with \`pi\` (Optional)"
+            echo "### Self-Contained Bundle"
             echo ""
-            echo "\`\`\`bash"
-            echo "npm install -g @earendil-works/pi-coding-agent"
-            echo "\`\`\`"
+            echo "This release bundles **LXGW WenKai Mono** (SIL OFL 1.1) and a standalone **Node.js + \`pi\` CLI** runtime inside \`PaperTerm.app\` — no Homebrew, Node.js, or Zotero installation required."
+            echo "On first launch, enter your **DeepSeek API Key** (or OpenAI / Anthropic / Gemini / OpenRouter, or skip to read PDFs offline)."
             echo ""
             echo "PaperTerm also works with Claude Code (\`claude\`), Codex (\`codex\`), or any CLI agent via Shell tabs (\`⌘⇧T\`)."
             echo ""

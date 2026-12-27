@@ -435,4 +435,236 @@ struct PDFViewportMathTests {
             Issue.record("Expected zoom factors, got \(r1) and \(r2)")
         }
     }
+
+    @Test("PDFPageLayoutIndex binary-search queries match exact geometry across 600 pages")
+    func binarySearchPageLayoutIndexOn600Pages() {
+        let pageCount = 600
+        let pageW: CGFloat = 612
+        let pageH: CGFloat = 792
+        let spacing: CGFloat = 20
+        var frames: [CGRect] = []
+        frames.reserveCapacity(pageCount)
+        var y: CGFloat = 62
+        for _ in 0..<pageCount {
+            frames.append(CGRect(x: 40, y: y, width: pageW, height: pageH))
+            y += pageH + spacing
+        }
+
+        // Visible range spanning pages 479..480 (1-based pp.480-481)
+        let p479 = frames[479]
+        let p480 = frames[480]
+        let visRect = CGRect(x: 0, y: p479.midY, width: 700, height: pageH)
+        let range = PDFPageLayoutIndex.visiblePageRange(in: frames, for: visRect)
+        #expect(range == 479...480)
+
+        // Current page at exact page midpoint and inside inter-page spacing
+        #expect(PDFPageLayoutIndex.currentPageIndex(in: frames, midY: p479.midY, pageSpacing: spacing) == 479)
+        #expect(PDFPageLayoutIndex.currentPageIndex(in: frames, midY: p480.minY - 5, pageSpacing: spacing) == 480)
+        #expect(PDFPageLayoutIndex.currentPageIndex(in: frames, midY: frames[0].minY, pageSpacing: spacing) == 0)
+        #expect(PDFPageLayoutIndex.currentPageIndex(in: frames, midY: frames[599].maxY, pageSpacing: spacing) == 599)
+
+        // Exact & margin hit-testing
+        #expect(PDFPageLayoutIndex.pageIndex(containing: CGPoint(x: 100, y: p479.midY), in: frames) == 479)
+        #expect(PDFPageLayoutIndex.pageIndex(containing: CGPoint(x: 25, y: p479.midY), in: frames, margin: 0) == nil)
+        #expect(PDFPageLayoutIndex.pageIndex(containing: CGPoint(x: 25, y: p479.midY), in: frames, margin: 24) == 479)
+
+        // Nearest page with margin tolerance
+        #expect(
+            PDFPageLayoutIndex.nearestPageIndex(
+                to: CGPoint(x: p480.maxX + 60, y: p480.midY),
+                in: frames,
+                maxDistance: 120
+            ) == 480
+        )
+        #expect(
+            PDFPageLayoutIndex.nearestPageIndex(
+                to: CGPoint(x: p480.maxX + 180, y: p480.midY),
+                in: frames,
+                maxDistance: 120
+            ) == nil
+        )
+
+        // Directional prefetch: down -> lo-1...hi+3, up -> lo-3...hi+1, clamped at ends
+        #expect(
+            PDFPageLayoutIndex.directionalPrefetchRange(visible: 10...11, pageCount: 600, scrollDirection: 1) == 9...14)
+        #expect(
+            PDFPageLayoutIndex.directionalPrefetchRange(visible: 10...11, pageCount: 600, scrollDirection: -1) == 7...12
+        )
+        #expect(
+            PDFPageLayoutIndex.directionalPrefetchRange(visible: 0...1, pageCount: 600, scrollDirection: -1) == 0...2)
+        #expect(
+            PDFPageLayoutIndex.directionalPrefetchRange(visible: 598...599, pageCount: 600, scrollDirection: 1)
+                == 597...599)
+    }
+
+    @Test(
+        "PDFScrollVelocityClassifier distinguishes normal reading scroll from ballistic 600p scrubbing with hysteresis"
+    )
+    func scrollVelocityClassifierStateMachine() {
+        var classifier = PDFScrollVelocityClassifier(
+            enterThresholdPointsPerSecond: 2400,
+            exitThresholdPointsPerSecond: 900,
+            instantJumpThresholdPoints: 1400,
+            idleResetSeconds: 0.14,
+            previewScaleFactor: 0.5,
+            settleDebounceMilliseconds: 90
+        )
+        #expect(classifier.mode == .normal)
+        #expect(classifier.previewScaleFactor == 0.5)
+        #expect(classifier.settleDebounceMilliseconds == 90)
+
+        // First sample establishes baseline -> stays normal
+        #expect(classifier.recordScroll(offsetY: 0, timestamp: 1.000) == .normal)
+
+        // Normal reading scroll (~600 pt/s -> 10pt per 16ms frame) stays normal
+        #expect(classifier.recordScroll(offsetY: 10, timestamp: 1.016) == .normal)
+        #expect(classifier.recordScroll(offsetY: 20, timestamp: 1.032) == .normal)
+        #expect(classifier.recordScroll(offsetY: 32, timestamp: 1.048) == .normal)
+
+        // High-velocity flick (~6000 pt/s -> 100pt per 16ms frame) enters ballisticScrub quickly
+        _ = classifier.recordScroll(offsetY: 132, timestamp: 1.064)
+        #expect(classifier.recordScroll(offsetY: 240, timestamp: 1.080) == .ballisticScrub)
+
+        // Hysteresis: moderate deceleration (~1500 pt/s, between exit 900 and enter 2400) stays in ballisticScrub
+        #expect(classifier.recordScroll(offsetY: 264, timestamp: 1.096) == .ballisticScrub)
+
+        // Decelerating smoothly below exitThreshold (<= 900 pt/s) returns to normal
+        var mode = classifier.mode
+        var y: CGFloat = 264
+        var t = 1.096
+        for _ in 0..<8 {
+            y += 4
+            t += 0.016
+            mode = classifier.recordScroll(offsetY: y, timestamp: t)
+        }
+        #expect(mode == .normal)
+
+        // Instant scrollbar drag jump (> 1400pt even after an idle gap) enters ballisticScrub immediately
+        #expect(classifier.recordScroll(offsetY: 25_000, timestamp: t + 0.5) == .ballisticScrub)
+
+        // Settle debounce callback exits ballisticScrub cleanly
+        classifier.markSettled()
+        #expect(classifier.mode == .normal)
+        #expect(classifier.smoothedVelocityPointsPerSecond == 0)
+
+        // Reset clears velocity history for programmatic jumps
+        classifier.reset(offsetY: 120_000, timestamp: t + 1.0)
+        #expect(classifier.mode == .normal)
+        #expect(classifier.recordScroll(offsetY: 120_012, timestamp: t + 1.016) == .normal)
+    }
+
+    @Test("PDFMultiPageSelectionMath orders downward/upward cross-page segments, clamps spans, and joins text cleanly")
+    func multiPageSelectionRangeMath() {
+        let sizes = (0..<6).map { _ in PDFPageSize(width: 600, height: 800) }
+
+        // 1. Single-page preserves exact anchor/extent points
+        let single = PDFMultiPageSelectionMath.pageSegments(
+            anchorPage: 2,
+            anchorPoint: CGPoint(x: 100, y: 200),
+            extentPage: 2,
+            extentPoint: CGPoint(x: 350, y: 240),
+            pageSizes: sizes
+        )
+        #expect(single.count == 1)
+        #expect(
+            single[0]
+                == PDFPageSelectionSegment(
+                    pageIndex: 2,
+                    startPoint: CGPoint(x: 100, y: 200),
+                    endPoint: CGPoint(x: 350, y: 240)
+                )
+        )
+
+        // 2. Downward drag across pages 1..3
+        let down = PDFMultiPageSelectionMath.pageSegments(
+            anchorPage: 1,
+            anchorPoint: CGPoint(x: 80, y: 700),
+            extentPage: 3,
+            extentPoint: CGPoint(x: 220, y: 120),
+            pageSizes: sizes
+        )
+        #expect(down.map(\.pageIndex) == [1, 2, 3])
+        #expect(down[0].startPoint == CGPoint(x: 80, y: 700))
+        #expect(down[0].endPoint == CGPoint(x: 600, y: 800))
+        #expect(down[1].startPoint == .zero)
+        #expect(down[1].endPoint == CGPoint(x: 600, y: 800))
+        #expect(down[2].startPoint == .zero)
+        #expect(down[2].endPoint == CGPoint(x: 220, y: 120))
+
+        // 3. Upward drag from page 4 -> page 2 orders ascending 2..4 with swapped endpoints
+        let up = PDFMultiPageSelectionMath.pageSegments(
+            anchorPage: 4,
+            anchorPoint: CGPoint(x: 300, y: 150),
+            extentPage: 2,
+            extentPoint: CGPoint(x: 90, y: 650),
+            pageSizes: sizes
+        )
+        #expect(up.map(\.pageIndex) == [2, 3, 4])
+        #expect(up[0].startPoint == CGPoint(x: 90, y: 650))
+        #expect(up[0].endPoint == CGPoint(x: 600, y: 800))
+        #expect(up[1].startPoint == .zero)
+        #expect(up[1].endPoint == CGPoint(x: 600, y: 800))
+        #expect(up[2].startPoint == .zero)
+        #expect(up[2].endPoint == CGPoint(x: 300, y: 150))
+
+        // 4. Span clamping caps huge drags cleanly in both directions
+        let cappedDown = PDFMultiPageSelectionMath.pageSegments(
+            anchorPage: 0,
+            anchorPoint: CGPoint(x: 10, y: 10),
+            extentPage: 5,
+            extentPoint: CGPoint(x: 20, y: 20),
+            pageSizes: sizes,
+            maxSpanPages: 3
+        )
+        #expect(cappedDown.map(\.pageIndex) == [0, 1, 2])
+        #expect(cappedDown.last?.endPoint == CGPoint(x: 600, y: 800))
+
+        // 5. Text joining & segment merging preserve single-page verbatim and skip blank pages
+        #expect(PDFMultiPageSelectionMath.joinPageTexts(["  exact single line  "]) == "  exact single line  ")
+        #expect(
+            PDFMultiPageSelectionMath.joinPageTexts(["First page end\n", "   \n", "\nSecond page start"])
+                == "First page end\nSecond page start"
+        )
+
+        let merged = PDFMultiPageSelectionMath.merge(segments: [
+            PDFSelectionResult(pageIndex: 2, text: "Page 2 text", rects: [PDFRect(x0: 10, y0: 20, x1: 100, y1: 35)]),
+            PDFSelectionResult(pageIndex: 3, text: "   ", rects: []),
+            PDFSelectionResult(pageIndex: 4, text: "Page 4 text", rects: [PDFRect(x0: 15, y0: 40, x1: 120, y1: 55)]),
+        ])
+        #expect(merged?.pageIndex == 2)
+        #expect(merged?.endPageIndex == 4)
+        #expect(merged?.isMultiPage == true)
+        #expect(merged?.text == "Page 2 text\nPage 4 text")
+        #expect(merged?.rects(forPage: 2).count == 1)
+        #expect(merged?.rects(forPage: 3).isEmpty == true)
+        #expect(merged?.rects(forPage: 4).count == 1)
+    }
+
+    @Test("PDFOutlineNavigator filters bilingual 600-node outlines by title/page and tracks active section")
+    func outlineNavigatorFilteringAndActiveSection() {
+        var items: [PDFOutlineItem] = [
+            PDFOutlineItem(level: 0, pageIndex: nil, title: "Part I Foundations"),
+            PDFOutlineItem(level: 1, pageIndex: 0, title: "第1章 绪论"),
+            PDFOutlineItem(level: 1, pageIndex: 48, title: "第3章 前馈神经网络"),
+            PDFOutlineItem(level: 2, pageIndex: 244, title: "8.4 FlashAttention 高效注意力"),
+            PDFOutlineItem(level: 2, pageIndex: 248, title: "8.5 多头自注意力变体"),
+        ]
+        for i in 5..<600 {
+            items.append(PDFOutlineItem(level: 2, pageIndex: min(599, 250 + i / 2), title: "Section \(i)"))
+        }
+
+        // Empty filter returns all 600 indices
+        #expect(PDFOutlineNavigator.filteredIndices(in: items, query: "   ").count == 600)
+
+        // Multi-token bilingual + page badge filter
+        #expect(PDFOutlineNavigator.filteredIndices(in: items, query: "flash 注意力") == [3])
+        #expect(PDFOutlineNavigator.filteredIndices(in: items, query: "p.245") == [3])
+        #expect(PDFOutlineNavigator.filteredIndices(in: items, query: "前馈") == [2])
+
+        // Active section tracking handles nil-page group items and selects deepest preceding section
+        #expect(PDFOutlineNavigator.activeItemIndex(in: items, forPageIndex: 0) == 1)
+        #expect(PDFOutlineNavigator.activeItemIndex(in: items, forPageIndex: 244) == 3)
+        #expect(PDFOutlineNavigator.activeItemIndex(in: items, forPageIndex: 246) == 3)
+        #expect(PDFOutlineNavigator.activeItemIndex(in: items, forPageIndex: 248) == 4)
+    }
 }

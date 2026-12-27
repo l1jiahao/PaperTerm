@@ -55,14 +55,70 @@ public struct PDFSearchHit: Sendable, Equatable, Hashable {
 }
 
 public struct PDFSelectionResult: Sendable, Equatable {
+    /// Anchor (lowest / start) 0-based page index of the selection.
     public let pageIndex: Int
+    /// End (highest) 0-based page index of the selection (equals `pageIndex` for single-page selections).
+    public let endPageIndex: Int
     public let text: String
+    /// Highlight quads on `pageIndex` (for single-page compatibility and anchor-Y lookup).
     public let rects: [PDFRect]
+    /// Per-page highlight quads keyed by 0-based page index across `pageIndex...endPageIndex`.
+    public let rectsByPage: [Int: [PDFRect]]
 
-    public init(pageIndex: Int, text: String, rects: [PDFRect]) {
+    public init(
+        pageIndex: Int,
+        text: String,
+        rects: [PDFRect],
+        endPageIndex: Int? = nil,
+        rectsByPage: [Int: [PDFRect]]? = nil
+    ) {
         self.pageIndex = pageIndex
+        self.endPageIndex = max(pageIndex, endPageIndex ?? pageIndex)
         self.text = text
         self.rects = rects
+        if let rectsByPage {
+            self.rectsByPage = rectsByPage
+        } else {
+            self.rectsByPage = rects.isEmpty ? [:] : [pageIndex: rects]
+        }
+    }
+
+    public var isMultiPage: Bool {
+        endPageIndex > pageIndex
+    }
+
+    public var selectedPageIndices: [Int] {
+        if !rectsByPage.isEmpty {
+            return rectsByPage.keys.sorted()
+        }
+        return Array(pageIndex...endPageIndex)
+    }
+
+    public func rects(forPage pageIndex: Int) -> [PDFRect] {
+        if let pageRects = rectsByPage[pageIndex] {
+            return pageRects
+        }
+        return pageIndex == self.pageIndex ? rects : []
+    }
+}
+
+public struct ExtractedPageTextEntry: Sendable, Codable, Equatable {
+    public let page: Int
+    public let text: String
+
+    public init(page: Int, text: String) {
+        self.page = page
+        self.text = text
+    }
+}
+
+public struct ExtractedPageTextBatch: Sendable, Codable, Equatable {
+    public let pageCount: Int
+    public let pages: [ExtractedPageTextEntry]
+
+    public init(pageCount: Int, pages: [ExtractedPageTextEntry]) {
+        self.pageCount = pageCount
+        self.pages = pages
     }
 }
 

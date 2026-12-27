@@ -1,5 +1,8 @@
+import AppKit
+import CoreText
 import Foundation
 import PaperCore
+import PaperLibrary
 import TerminalKit
 
 public enum DefaultZoomPreset: String, Sendable, Equatable, CaseIterable {
@@ -87,7 +90,55 @@ extension Notification.Name {
 public final class AppPreferences {
     public static let shared = AppPreferences()
 
+    public static let bundledLXGWFontFamily = "LXGW WenKai Mono"
+    private static var hasRegisteredBundledFonts = false
+
+    /// Registers any `.ttf`/`.otf` fonts inside `Bundle.main/Contents/Resources/Fonts/` process-locally
+    /// (in addition to `ATSApplicationFontsPath` in `Info.plist`) and reports whether `LXGW WenKai Mono` is available.
+    @discardableResult
+    public static func registerBundledFontsIfNeeded() -> Bool {
+        if !hasRegisteredBundledFonts {
+            hasRegisteredBundledFonts = true
+            var fontDirs: [URL] = []
+            if let resURL = Bundle.main.resourceURL {
+                fontDirs.append(resURL.appendingPathComponent("Fonts", isDirectory: true))
+            }
+            if let exeDir = Bundle.main.executableURL?.deletingLastPathComponent() {
+                fontDirs.append(
+                    exeDir.appendingPathComponent("../Resources/Fonts", isDirectory: true).standardizedFileURL)
+            }
+            let fm = FileManager.default
+            var seenPaths = Set<String>()
+            for dir in fontDirs {
+                guard let entries = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+                    continue
+                }
+                for url in entries where ["ttf", "otf", "ttc"].contains(url.pathExtension.lowercased()) {
+                    let canonical = url.standardizedFileURL.path
+                    guard seenPaths.insert(canonical).inserted else { continue }
+                    CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+                }
+            }
+        }
+        return NSFontManager.shared.availableFontFamilies.contains(bundledLXGWFontFamily)
+    }
+
+    public static var isLXGWFontBundledInApp: Bool {
+        var candidates: [URL] = []
+        if let resURL = Bundle.main.resourceURL {
+            candidates.append(resURL.appendingPathComponent("Fonts/LXGWWenKaiMono-Regular.ttf", isDirectory: false))
+        }
+        if let exeDir = Bundle.main.executableURL?.deletingLastPathComponent() {
+            candidates.append(
+                exeDir.appendingPathComponent("../Resources/Fonts/LXGWWenKaiMono-Regular.ttf", isDirectory: false)
+                    .standardizedFileURL
+            )
+        }
+        return candidates.contains { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
     private enum Key {
+        static let hasCompletedOnboarding = "paper_term.hasCompletedOnboarding"
         static let languageMode = "paper_term.languageMode"
         static let pointerMode = "paper_term.pointerMode"
         static let isDarkPaperMode = "paper_term.isDarkPaperMode"
@@ -100,6 +151,11 @@ public final class AppPreferences {
         static let renderLatexImagesInTerminal = "paper_term.renderLatexImagesInTerminal"
         static let agentReadingMode = "paper_term.agentReadingMode"
         static let autoSwitchVisionForFigures = "paper_term.autoSwitchVisionForFigures"
+        static let agentCredentialMode = "paper_term.agentCredentialMode"
+        static let agentProvider = "paper_term.agentProvider"
+        static let agentModelID = "paper_term.agentModelID"
+        static let agentCustomBaseURL = "paper_term.agentCustomBaseURL"
+        static let agentRuntimePreference = "paper_term.agentRuntimePreference"
         static let terminalAppearance = "paper_term.terminalAppearance"
         static let terminalFontFamily = "paper_term.terminalFontFamily"
         static let terminalCJKFallbackFontFamily = "paper_term.terminalCJKFallbackFontFamily"
@@ -112,7 +168,16 @@ public final class AppPreferences {
     }
 
     private let defaults: UserDefaults
+    public let credentialStore: AgentCredentialStore
     private var lastAgentModeWriteTimestamp: Double = 0
+
+    public var hasCompletedOnboarding: Bool {
+        didSet {
+            guard hasCompletedOnboarding != oldValue else { return }
+            defaults.set(hasCompletedOnboarding, forKey: Key.hasCompletedOnboarding)
+            notifyChanged()
+        }
+    }
 
     public var languageMode: AppLanguageMode {
         didSet {
@@ -226,6 +291,124 @@ public final class AppPreferences {
             defaults.set(autoSwitchVisionForFigures, forKey: Key.autoSwitchVisionForFigures)
             syncAgentModeFile()
             notifyChanged()
+        }
+    }
+
+    public var agentCredentialMode: AgentCredentialMode {
+        didSet {
+            guard agentCredentialMode != oldValue else { return }
+            defaults.set(agentCredentialMode.rawValue, forKey: Key.agentCredentialMode)
+            syncManagedPiConfig()
+            notifyChanged()
+        }
+    }
+
+    public var agentProvider: AgentProvider {
+        didSet {
+            guard agentProvider != oldValue else { return }
+            defaults.set(agentProvider.rawValue, forKey: Key.agentProvider)
+            // Reset provider-specific model override when switching providers unless already valid for the new provider.
+            if let existingModel = agentModelID,
+                !agentProvider.recommendedModels.contains(where: { $0.id == existingModel })
+            {
+                agentModelID = nil
+            }
+            syncManagedPiConfig()
+            notifyChanged()
+        }
+    }
+
+    public var agentModelID: String? {
+        didSet {
+            let trimmed = agentModelID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleaned = (trimmed?.isEmpty == false) ? trimmed : nil
+            if cleaned != agentModelID {
+                agentModelID = cleaned
+                return
+            }
+            guard cleaned != oldValue else { return }
+            if let cleaned {
+                defaults.set(cleaned, forKey: Key.agentModelID)
+            } else {
+                defaults.removeObject(forKey: Key.agentModelID)
+            }
+            syncManagedPiConfig()
+            notifyChanged()
+        }
+    }
+
+    public var agentCustomBaseURL: String? {
+        didSet {
+            let cleaned = AgentProviderValidator.normalizeBaseURL(agentCustomBaseURL)
+            if cleaned != agentCustomBaseURL {
+                agentCustomBaseURL = cleaned
+                return
+            }
+            guard cleaned != oldValue else { return }
+            if let cleaned {
+                defaults.set(cleaned, forKey: Key.agentCustomBaseURL)
+            } else {
+                defaults.removeObject(forKey: Key.agentCustomBaseURL)
+            }
+            syncManagedPiConfig()
+            notifyChanged()
+        }
+    }
+
+    public var agentRuntimePreference: AgentRuntimePreference {
+        didSet {
+            guard agentRuntimePreference != oldValue else { return }
+            defaults.set(agentRuntimePreference.rawValue, forKey: Key.agentRuntimePreference)
+            AgentLauncher.invalidatePiBinaryCache()
+            AgentLauncher.prewarmPiBinaryCache(preference: agentRuntimePreference)
+            notifyChanged()
+        }
+    }
+
+    public var effectiveAgentModelID: String {
+        agentModelID ?? agentProvider.defaultModelID
+    }
+
+    public func apiKey(for provider: AgentProvider) -> String? {
+        credentialStore.loadAPIKey(for: provider)
+    }
+
+    public func saveAPIKey(_ apiKey: String, for provider: AgentProvider) throws {
+        try credentialStore.saveAPIKey(apiKey, for: provider)
+        syncManagedPiConfig()
+        notifyChanged()
+    }
+
+    public func deleteAPIKey(for provider: AgentProvider) throws {
+        try credentialStore.deleteAPIKey(for: provider)
+        notifyChanged()
+    }
+
+    public func currentAgentLaunchProfile() -> AgentLaunchProfile {
+        if agentCredentialMode == .paperTermManaged {
+            syncManagedPiConfig()
+        }
+        return AgentLaunchProfile(
+            credentialMode: agentCredentialMode,
+            provider: agentProvider,
+            apiKey: agentCredentialMode == .paperTermManaged ? apiKey(for: agentProvider) : nil,
+            modelID: effectiveAgentModelID,
+            customBaseURL: agentCustomBaseURL,
+            managedAgentDir: ManagedPiConfigWriter.defaultAgentDirectory(),
+            runtimePreference: agentRuntimePreference
+        )
+    }
+
+    public func syncManagedPiConfig() {
+        guard agentCredentialMode == .paperTermManaged else { return }
+        do {
+            try ManagedPiConfigWriter.sync(
+                provider: agentProvider,
+                modelID: effectiveAgentModelID,
+                customBaseURL: agentCustomBaseURL
+            )
+        } catch {
+            fputs("[PaperTerm] Failed to sync managed pi config: \(error.localizedDescription)\n", stderr)
         }
     }
 
@@ -358,6 +541,9 @@ public final class AppPreferences {
         if let customZoteroDirectoryPath {
             return URL(fileURLWithPath: (customZoteroDirectoryPath as NSString).expandingTildeInPath, isDirectory: true)
         }
+        if let detected = ZoteroDataDirectoryDetector.detect() {
+            return detected.directoryURL
+        }
         return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Zotero", isDirectory: true)
     }
 
@@ -373,8 +559,15 @@ public final class AppPreferences {
         return AgentLauncher.defaultAgentWorkspaceDirectory()
     }
 
-    public init(defaults: UserDefaults = .standard) {
+    public init(
+        defaults: UserDefaults = .standard,
+        credentialStore: AgentCredentialStore = .shared
+    ) {
         self.defaults = defaults
+        self.credentialStore = credentialStore
+
+        let hasBundledLXGW = Self.registerBundledFontsIfNeeded()
+        self.hasCompletedOnboarding = defaults.object(forKey: Key.hasCompletedOnboarding) as? Bool ?? false
 
         self.languageMode =
             AppLanguageMode.fromStoredRawValue(defaults.string(forKey: Key.languageMode))
@@ -410,15 +603,36 @@ public final class AppPreferences {
         }
         self.autoSwitchVisionForFigures =
             defaults.object(forKey: Key.autoSwitchVisionForFigures) as? Bool ?? true
+        self.agentCredentialMode =
+            AgentCredentialMode.fromStoredRawValue(defaults.string(forKey: Key.agentCredentialMode))
+        self.agentProvider =
+            AgentProvider.fromStoredRawValue(defaults.string(forKey: Key.agentProvider))
+        let rawModel = defaults.string(forKey: Key.agentModelID)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.agentModelID = (rawModel?.isEmpty == false) ? rawModel : nil
+        self.agentCustomBaseURL =
+            AgentProviderValidator.normalizeBaseURL(defaults.string(forKey: Key.agentCustomBaseURL))
+        self.agentRuntimePreference =
+            AgentRuntimePreference.fromStoredRawValue(defaults.string(forKey: Key.agentRuntimePreference))
         self.terminalAppearance =
             TerminalAppearanceMode.fromStoredRawValue(defaults.string(forKey: Key.terminalAppearance))
-        self.terminalFontFamily =
-            TerminalFontConfigurationBuilder.normalizeFontFamily(defaults.string(forKey: Key.terminalFontFamily))
+
+        if defaults.object(forKey: Key.terminalFontFamily) == nil, hasBundledLXGW {
+            self.terminalFontFamily = Self.bundledLXGWFontFamily
+        } else {
+            self.terminalFontFamily =
+                TerminalFontConfigurationBuilder.normalizeFontFamily(defaults.string(forKey: Key.terminalFontFamily))
+        }
         self.terminalCJKFallbackFontFamily =
             TerminalFontConfigurationBuilder.normalizeFontFamily(
                 defaults.string(forKey: Key.terminalCJKFallbackFontFamily))
-        self.terminalBoldEmphasis =
-            TerminalBoldEmphasisStyle.fromStoredRawValue(defaults.string(forKey: Key.terminalBoldEmphasis))
+        if defaults.object(forKey: Key.terminalBoldEmphasis) == nil,
+            self.terminalFontFamily == Self.bundledLXGWFontFamily
+        {
+            self.terminalBoldEmphasis = .terracotta
+        } else {
+            self.terminalBoldEmphasis =
+                TerminalBoldEmphasisStyle.fromStoredRawValue(defaults.string(forKey: Key.terminalBoldEmphasis))
+        }
         self.terminalFontSize = Self.clamp(
             defaults.object(forKey: Key.terminalFontSize) as? Double ?? 13.5,
             min: 11.0,
@@ -427,8 +641,12 @@ public final class AppPreferences {
         )
         self.startupTabPreset =
             defaults.string(forKey: Key.startupTabPreset).flatMap(StartupTabPreset.init(rawValue:)) ?? .piAgent
-        self.autoSyncZoteroOnLaunch =
-            defaults.object(forKey: Key.autoSyncZoteroOnLaunch) as? Bool ?? true
+        if let storedAutoSync = defaults.object(forKey: Key.autoSyncZoteroOnLaunch) as? Bool {
+            self.autoSyncZoteroOnLaunch = storedAutoSync
+        } else {
+            // Only enable automatic background Zotero sync by default when a local Zotero database exists.
+            self.autoSyncZoteroOnLaunch = (ZoteroDataDirectoryDetector.detect() != nil)
+        }
         let rawZotero = defaults.string(forKey: Key.customZoteroDirectoryPath)?.trimmingCharacters(
             in: .whitespacesAndNewlines)
         self.customZoteroDirectoryPath = (rawZotero?.isEmpty == false) ? rawZotero : nil
@@ -437,9 +655,11 @@ public final class AppPreferences {
         self.customAgentWorkspacePath = (rawWorkspace?.isEmpty == false) ? rawWorkspace : nil
         syncMathRenderModeFile()
         syncAgentModeFile()
+        syncManagedPiConfig()
     }
 
     public func resetToDefaults() {
+        let hasBundledLXGW = Self.registerBundledFontsIfNeeded()
         languageMode = .system
         pointerMode = .smart
         isDarkPaperMode = false
@@ -452,17 +672,23 @@ public final class AppPreferences {
         renderLatexImagesInTerminal = true
         agentReadingMode = .auto
         autoSwitchVisionForFigures = true
+        agentCredentialMode = .paperTermManaged
+        agentProvider = .deepseek
+        agentModelID = nil
+        agentCustomBaseURL = nil
+        agentRuntimePreference = .bundledPreferred
         terminalAppearance = .light
-        terminalFontFamily = nil
+        terminalFontFamily = hasBundledLXGW ? Self.bundledLXGWFontFamily : nil
         terminalCJKFallbackFontFamily = nil
-        terminalBoldEmphasis = .classic
+        terminalBoldEmphasis = hasBundledLXGW ? .terracotta : .classic
         terminalFontSize = 13.5
         startupTabPreset = .piAgent
-        autoSyncZoteroOnLaunch = true
+        autoSyncZoteroOnLaunch = (ZoteroDataDirectoryDetector.detect() != nil)
         customZoteroDirectoryPath = nil
         customAgentWorkspacePath = nil
         syncMathRenderModeFile()
         syncAgentModeFile()
+        syncManagedPiConfig()
         notifyChanged()
     }
 

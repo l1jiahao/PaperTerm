@@ -1,4 +1,5 @@
 import AgentBridge
+import AppKit
 import Foundation
 import GhosttyTerminal
 import Testing
@@ -1136,5 +1137,723 @@ struct TerminalKitTests {
         #expect(!vc.debugRenderedTerminalConfig.contains("bold-color"))
         #expect(!vc.debugRenderedTerminalConfig.contains("font-style-bold"))
         #expect(vc.debugRenderedTerminalConfig.contains("font-synthetic-style = bold,italic,bold-italic"))
+    }
+
+    @Test(
+        "TerminalFocusPolicy routes default/selection/sheet focus to Terminal while protecting sheets and text inputs"
+    )
+    func focusPolicyMatrix() {
+        let normalEnv = TerminalFocusEnvironment(
+            hasActiveTerminalSession: true,
+            isWindowAttached: true,
+            hasAttachedSheet: false,
+            isEditingTextInput: false,
+            isPDFSearchFieldFocused: false,
+            isTerminalAlreadyFocused: false
+        )
+        for trigger in TerminalAutoFocusTrigger.allCases {
+            #expect(TerminalFocusPolicy.shouldFocusTerminal(trigger: trigger, environment: normalEnv) == true)
+        }
+
+        // Already-focused terminal returns `.alreadyFocused` (no redundant acquire, caller still sees focused == true),
+        // preventing `handleCloseSearch()` from falling back to `focusReader()` when terminal already holds focus.
+        let alreadyFocusedEnv = TerminalFocusEnvironment(
+            hasActiveTerminalSession: true,
+            isWindowAttached: true,
+            hasAttachedSheet: false,
+            isEditingTextInput: false,
+            isPDFSearchFieldFocused: false,
+            isTerminalAlreadyFocused: true
+        )
+        for trigger in TerminalAutoFocusTrigger.allCases {
+            #expect(
+                TerminalFocusPolicy.resolveFocusAction(trigger: trigger, environment: alreadyFocusedEnv)
+                    == .alreadyFocused
+            )
+            #expect(TerminalFocusPolicy.shouldFocusTerminal(trigger: trigger, environment: alreadyFocusedEnv) == false)
+        }
+
+        // Guardrails: missing session, detached window, or open sheet (⌘P/⌘O) -> `.keepCurrentFocus`.
+        let blockedEnvs: [TerminalFocusEnvironment] = [
+            TerminalFocusEnvironment(
+                hasActiveTerminalSession: false,
+                isWindowAttached: true,
+                hasAttachedSheet: false,
+                isEditingTextInput: false,
+                isPDFSearchFieldFocused: false,
+                isTerminalAlreadyFocused: false
+            ),
+            TerminalFocusEnvironment(
+                hasActiveTerminalSession: true,
+                isWindowAttached: false,
+                hasAttachedSheet: false,
+                isEditingTextInput: false,
+                isPDFSearchFieldFocused: false,
+                isTerminalAlreadyFocused: false
+            ),
+            TerminalFocusEnvironment(
+                hasActiveTerminalSession: true,
+                isWindowAttached: true,
+                hasAttachedSheet: true,
+                isEditingTextInput: false,
+                isPDFSearchFieldFocused: false,
+                isTerminalAlreadyFocused: true
+            ),
+        ]
+        for env in blockedEnvs {
+            for trigger in TerminalAutoFocusTrigger.allCases {
+                #expect(TerminalFocusPolicy.resolveFocusAction(trigger: trigger, environment: env) == .keepCurrentFocus)
+                #expect(TerminalFocusPolicy.shouldFocusTerminal(trigger: trigger, environment: env) == false)
+            }
+        }
+
+        // Active ⌘F PDF search field: protected on launch/sheet-cancel, transitions cleanly on explicit PDF selection/open/close/⌘2.
+        let searchFieldEnv = TerminalFocusEnvironment(
+            hasActiveTerminalSession: true,
+            isWindowAttached: true,
+            hasAttachedSheet: false,
+            isEditingTextInput: true,
+            isPDFSearchFieldFocused: true,
+            isTerminalAlreadyFocused: false
+        )
+        #expect(TerminalFocusPolicy.shouldFocusTerminal(trigger: .initialLaunch, environment: searchFieldEnv) == false)
+        #expect(TerminalFocusPolicy.shouldFocusTerminal(trigger: .sheetDismissed, environment: searchFieldEnv) == false)
+        #expect(
+            TerminalFocusPolicy.shouldFocusTerminal(trigger: .pdfSelectionCompleted, environment: searchFieldEnv)
+                == true
+        )
+        #expect(
+            TerminalFocusPolicy.shouldFocusTerminal(trigger: .pdfCanvasClicked, environment: searchFieldEnv) == true
+        )
+        #expect(TerminalFocusPolicy.shouldFocusTerminal(trigger: .documentOpened, environment: searchFieldEnv) == true)
+        #expect(TerminalFocusPolicy.shouldFocusTerminal(trigger: .pdfSearchClosed, environment: searchFieldEnv) == true)
+        #expect(
+            TerminalFocusPolicy.shouldFocusTerminal(trigger: .explicitUserRequest, environment: searchFieldEnv) == true
+        )
+
+        // Unrelated editable text input: never stolen by passive triggers.
+        let otherTextInputEnv = TerminalFocusEnvironment(
+            hasActiveTerminalSession: true,
+            isWindowAttached: true,
+            hasAttachedSheet: false,
+            isEditingTextInput: true,
+            isPDFSearchFieldFocused: false,
+            isTerminalAlreadyFocused: false
+        )
+        #expect(
+            TerminalFocusPolicy.shouldFocusTerminal(trigger: .initialLaunch, environment: otherTextInputEnv) == false
+        )
+        #expect(
+            TerminalFocusPolicy.shouldFocusTerminal(trigger: .documentOpened, environment: otherTextInputEnv) == false
+        )
+        #expect(
+            TerminalFocusPolicy.shouldFocusTerminal(trigger: .sheetDismissed, environment: otherTextInputEnv) == false
+        )
+        #expect(
+            TerminalFocusPolicy.shouldFocusTerminal(trigger: .pdfSelectionCompleted, environment: otherTextInputEnv)
+                == false
+        )
+        #expect(
+            TerminalFocusPolicy.shouldFocusTerminal(trigger: .pdfCanvasClicked, environment: otherTextInputEnv) == false
+        )
+        #expect(
+            TerminalFocusPolicy.shouldFocusTerminal(trigger: .explicitUserRequest, environment: otherTextInputEnv)
+                == true
+        )
+    }
+
+    @Test("TerminalCopyActionPolicy strictly matches plain ⌘C and prioritizes terminal selection over PDF fallback")
+    func copyActionPolicyMatrix() {
+        #expect(TerminalCopyActionPolicy.isPlainCommandC(charactersIgnoringModifiers: "c", modifierFlags: .command))
+        #expect(TerminalCopyActionPolicy.isPlainCommandC(charactersIgnoringModifiers: "C", modifierFlags: .command))
+        #expect(
+            TerminalCopyActionPolicy.isPlainCommandC(
+                charactersIgnoringModifiers: "c",
+                modifierFlags: [.command, .capsLock, .function]
+            )
+        )
+
+        // Control+C, Shift+Cmd+C, Option+Cmd+C, Cmd+V, and plain "c" must never trigger PDF copy fallback.
+        #expect(!TerminalCopyActionPolicy.isPlainCommandC(charactersIgnoringModifiers: "c", modifierFlags: .control))
+        #expect(
+            !TerminalCopyActionPolicy.isPlainCommandC(
+                charactersIgnoringModifiers: "c",
+                modifierFlags: [.command, .shift]
+            )
+        )
+        #expect(
+            !TerminalCopyActionPolicy.isPlainCommandC(
+                charactersIgnoringModifiers: "c",
+                modifierFlags: [.command, .option]
+            )
+        )
+        #expect(
+            !TerminalCopyActionPolicy.isPlainCommandC(
+                charactersIgnoringModifiers: "c",
+                modifierFlags: [.command, .control]
+            )
+        )
+        #expect(!TerminalCopyActionPolicy.isPlainCommandC(charactersIgnoringModifiers: "v", modifierFlags: .command))
+        #expect(!TerminalCopyActionPolicy.isPlainCommandC(charactersIgnoringModifiers: "c", modifierFlags: []))
+        #expect(!TerminalCopyActionPolicy.isPlainCommandC(charactersIgnoringModifiers: nil, modifierFlags: .command))
+
+        #expect(
+            TerminalCopyActionPolicy.resolveCopyAction(terminalHasSelection: true, companionHasSelection: true)
+                == .copyFromTerminal
+        )
+        #expect(
+            TerminalCopyActionPolicy.resolveCopyAction(terminalHasSelection: true, companionHasSelection: false)
+                == .copyFromTerminal
+        )
+        #expect(
+            TerminalCopyActionPolicy.resolveCopyAction(terminalHasSelection: false, companionHasSelection: true)
+                == .copyFromCompanionPDF
+        )
+        #expect(
+            TerminalCopyActionPolicy.resolveCopyAction(terminalHasSelection: false, companionHasSelection: false)
+                == .passThroughToTerminal
+        )
+    }
+
+    @Test("PaperTerminalView falls back to companion PDF copy on ⌘C/copy: only when focused with no terminal selection")
+    @MainActor
+    func paperTerminalViewCopyFallbackAndResponderInspection() throws {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 400),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 400))
+        window.contentView = container
+
+        let terminalView = PaperTerminalView(frame: NSRect(x: 320, y: 0, width: 320, height: 400))
+        let searchField = NSTextField(frame: NSRect(x: 16, y: 340, width: 200, height: 24))
+        searchField.isEditable = true
+        let readOnlyLabel = NSTextField(labelWithString: "Read-only")
+
+        container.addSubview(terminalView)
+        container.addSubview(searchField)
+        container.addSubview(readOnlyLabel)
+
+        var fallbackCount = 0
+        var companionHasSelection = true
+        terminalView.onFallbackCopyWhenNoSelection = {
+            guard companionHasSelection else { return false }
+            fallbackCount += 1
+            return true
+        }
+
+        // Responder inspection accurately distinguishes editable text field editors from terminal/window/labels.
+        #expect(TerminalFocusPolicy.isResponderEditingTextInput(nil) == false)
+        #expect(TerminalFocusPolicy.isResponderEditingTextInput(window) == false)
+        #expect(TerminalFocusPolicy.isResponderEditingTextInput(terminalView) == false)
+        #expect(TerminalFocusPolicy.isResponderEditingTextInput(readOnlyLabel) == false)
+
+        // Focus searchField -> field editor (NSTextView) becomes firstResponder.
+        #expect(window.makeFirstResponder(searchField) == true)
+        #expect(TerminalFocusPolicy.isResponderEditingTextInput(window.firstResponder) == true)
+
+        let cmdC = try #require(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: .command,
+                timestamp: 1.0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                characters: "c",
+                charactersIgnoringModifiers: "c",
+                isARepeat: false,
+                keyCode: 8
+            )
+        )
+        let ctrlC = try #require(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: .control,
+                timestamp: 2.0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                characters: "\u{03}",
+                charactersIgnoringModifiers: "c",
+                isARepeat: false,
+                keyCode: 8
+            )
+        )
+        let cmdShiftC = try #require(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [.command, .shift],
+                timestamp: 3.0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                characters: "C",
+                charactersIgnoringModifiers: "c",
+                isARepeat: false,
+                keyCode: 8
+            )
+        )
+
+        // While searchField is focused, PaperTerminalView never steals ⌘C.
+        #expect(terminalView.performKeyEquivalent(with: cmdC) == false)
+        #expect(fallbackCount == 0)
+
+        // Focus terminalView (no Ghostty selection): ⌘C invokes companion PDF copy fallback once.
+        #expect(terminalView.acquireProgrammaticFocus() == true)
+        #expect(window.firstResponder === terminalView)
+        #expect(TerminalFocusPolicy.isResponderEditingTextInput(window.firstResponder) == false)
+        #expect(terminalView.hasTerminalSelection == false)
+
+        #expect(terminalView.performKeyEquivalent(with: cmdC) == true)
+        #expect(fallbackCount == 1)
+
+        // Edit -> Copy menu dispatch also falls back cleanly when terminal has no selection.
+        terminalView.copy(nil)
+        #expect(fallbackCount == 2)
+
+        // Ctrl+C and ⌘⇧C never trigger PDF copy fallback.
+        _ = terminalView.performKeyEquivalent(with: ctrlC)
+        _ = terminalView.performKeyEquivalent(with: cmdShiftC)
+        #expect(fallbackCount == 2)
+
+        // When companion PDF also has no selection, fallback returns false and does not claim handling.
+        companionHasSelection = false
+        #expect(terminalView.performKeyEquivalent(with: cmdC) == false)
+        #expect(fallbackCount == 2)
+    }
+
+    @Test(
+        "TerminalAppShortcutPolicy defers all PaperTerm menu ⌘ shortcuts to NSApp.mainMenu while preserving terminal keys"
+    )
+    @MainActor
+    func appShortcutDeferralPolicyAndLiveGhosttySurface() throws {
+        // Plain ⌘ shortcuts owned by PaperTerm menus
+        for key in ["f", "F", "1", "2", ",", "t", "w", "n", "o", "p", "r", "q", "h", "m", "=", "+", "-", "0"] {
+            #expect(
+                TerminalAppShortcutPolicy.shouldDeferToMainMenu(
+                    charactersIgnoringModifiers: key,
+                    modifierFlags: .command
+                ) == true
+            )
+            // Caps Lock / Fn flags must not defeat app menu deferral.
+            #expect(
+                TerminalAppShortcutPolicy.shouldDeferToMainMenu(
+                    charactersIgnoringModifiers: key,
+                    modifierFlags: [.command, .capsLock, .function]
+                ) == true
+            )
+        }
+
+        // ⌘⇧ shortcuts owned by PaperTerm menus
+        for key in ["t", "T", "w", "W", "a", "A", "b", "B", "d", "D", "i", "I", "m", "M", "s", "S", "+"] {
+            #expect(
+                TerminalAppShortcutPolicy.shouldDeferToMainMenu(
+                    charactersIgnoringModifiers: key,
+                    modifierFlags: [.command, .shift]
+                ) == true
+            )
+        }
+
+        // ⌘⌥H (Hide Others)
+        #expect(
+            TerminalAppShortcutPolicy.shouldDeferToMainMenu(
+                charactersIgnoringModifiers: "h",
+                modifierFlags: [.command, .option]
+            ) == true
+        )
+
+        // Terminal-native shortcuts must NEVER be deferred away from Ghostty / PaperTerminalView.
+        let preservedCases: [(String?, NSEvent.ModifierFlags)] = [
+            ("c", .command),
+            ("v", .command),
+            ("a", .command),
+            ("k", .command),
+            ("x", .command),
+            ("z", .command),
+            ("c", .control),
+            ("f", .control),
+            ("t", .control),
+            ("w", .control),
+            ("f", .option),
+            ("f", []),
+            ("\u{1B}", []),
+            (nil, .command),
+        ]
+        for (chars, mods) in preservedCases {
+            #expect(
+                TerminalAppShortcutPolicy.shouldDeferToMainMenu(
+                    charactersIgnoringModifiers: chars,
+                    modifierFlags: mods
+                ) == false
+            )
+        }
+
+        // Live Ghostty surface regression guard: Ghostty's default macOS keymap binds super+f, super+1,
+        // super+,, super+t, super+w, super+=, super+shift+d; PaperTerminalView MUST return false so
+        // NSApp.mainMenu receives them instead of Ghostty swallowing them in performKeyEquivalent.
+        let controller = TerminalController(
+            configSource: .generated(TerminalWorkspaceViewController.makeBaseConfiguration().rendered),
+            theme: TerminalWorkspaceViewController.makeTerminalTheme()
+        )
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 400),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        let terminalView = PaperTerminalView(frame: NSRect(x: 0, y: 0, width: 640, height: 400))
+        terminalView.controller = controller
+        window.contentView = terminalView
+        defer {
+            terminalView.setSurfaceVisible(false)
+            terminalView.controller = nil
+            window.contentView = nil
+        }
+
+        #expect(terminalView.acquireProgrammaticFocus() == true)
+        #expect(window.firstResponder === terminalView)
+
+        let deferredEvents: [(String, UInt16, NSEvent.ModifierFlags)] = [
+            ("f", 3, .command),  // ⌘F Find in Paper (Ghostty default: start_search)
+            ("1", 18, .command),  // ⌘1 Focus PDF (Ghostty default: goto_tab:1)
+            ("2", 19, .command),  // ⌘2 Focus Terminal (Ghostty default: goto_tab:2)
+            (",", 43, .command),  // ⌘, Settings (Ghostty default: open_config)
+            ("t", 17, .command),  // ⌘T New pi Tab (Ghostty default: new_tab)
+            ("w", 13, .command),  // ⌘W Close Tab/Window (Ghostty default: close_surface)
+            ("=", 24, .command),  // ⌘= Zoom In PDF (Ghostty default: increase_font_size)
+            ("D", 2, [.command, .shift]),  // ⌘⇧D Toggle Dark Terminal (Ghostty default: new_split:down)
+            ("T", 17, [.command, .shift]),  // ⌘⇧T New Shell Tab
+            ("h", 4, [.command, .option]),  // ⌘⌥H Hide Others
+        ]
+
+        for (chars, keyCode, mods) in deferredEvents {
+            let event = try #require(
+                NSEvent.keyEvent(
+                    with: .keyDown,
+                    location: .zero,
+                    modifierFlags: mods,
+                    timestamp: 10.0,
+                    windowNumber: window.windowNumber,
+                    context: nil,
+                    characters: chars,
+                    charactersIgnoringModifiers: chars,
+                    isARepeat: false,
+                    keyCode: keyCode
+                )
+            )
+            #expect(
+                terminalView.performKeyEquivalent(with: event) == false,
+                "Expected PaperTerminalView to defer \(chars) (\(mods)) to NSApp.mainMenu"
+            )
+        }
+    }
+
+    @Test("TerminalTabSession suppresses redundant onStateChanged callbacks on no-op focus and duplicate titles")
+    @MainActor
+    func tabSessionDeduplicatesVisualStateCallbacks() {
+        let controller = TerminalController(
+            configSource: .generated(TerminalWorkspaceViewController.makeBaseConfiguration().rendered),
+            theme: TerminalWorkspaceViewController.makeTerminalTheme()
+        )
+        let store = PaperBridgeStore(sessionID: "dedup-state-test")
+        let launch = AgentLauncher.resolveLaunch(
+            kind: .shell,
+            workingDirectory: URL(fileURLWithPath: "/tmp"),
+            bridgeStore: store,
+            snapshot: nil
+        )
+        let session = TerminalTabSession(launch: launch, controller: controller)
+        defer { session.shutdown() }
+
+        var stateChanges = 0
+        session.onStateChanged = { _ in
+            stateChanges += 1
+        }
+
+        // Calling focus() or setVisible(true) when already read must NOT trigger tab strip rebuilds.
+        _ = session.focus()
+        session.setVisible(true)
+        #expect(stateChanges == 0)
+
+        // Setting the exact same title does not fire onStateChanged.
+        session.terminalDidChangeTitle("Shell")
+        #expect(stateChanges == 0)
+
+        // Genuine title change fires once; repeating it fires zero additional times.
+        session.terminalDidChangeTitle("pi — Chapter 8")
+        #expect(stateChanges == 1)
+        session.terminalDidChangeTitle("pi — Chapter 8")
+        #expect(stateChanges == 1)
+
+        // Progress status transition fires once; idle transition fires once.
+        session.terminalDidReportProgress(state: .indeterminate, percent: nil)
+        #expect(stateChanges == 2)
+        session.terminalDidReportProgress(state: .remove, percent: nil)
+        #expect(stateChanges == 3)
+    }
+
+    @Test("AgentLauncher cached pi lookup returns consistent executable or nil across repeated calls")
+    func cachedPiBinaryLookupConsistency() {
+        AgentLauncher.invalidatePiBinaryCache()
+        let first = AgentLauncher.findPiBinaryCached()
+        let second = AgentLauncher.findPiBinaryCached()
+        #expect(first == second)
+        if let first {
+            #expect(FileManager.default.isExecutableFile(atPath: first))
+        }
+    }
+
+    @Test("AgentCredentialStore persists API keys atomically with strict 0600 permissions")
+    func credentialStoreAtomic0600Roundtrip() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paper_term_creds_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let credURL = tempDir.appendingPathComponent("credentials.json", isDirectory: false)
+        let store = AgentCredentialStore(fileURL: credURL)
+
+        #expect(store.loadAPIKey(for: .deepseek) == nil)
+        #expect(store.configuredProviders().isEmpty)
+
+        try store.saveAPIKey("  sk-deepseek-test-1234567890  ", for: .deepseek)
+        #expect(store.loadAPIKey(for: .deepseek) == "sk-deepseek-test-1234567890")
+        #expect(store.configuredProviders() == [.deepseek])
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: credURL.path)
+        let posix = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(posix == 0o600)
+
+        #expect(AgentCredentialStore.maskedPreview(for: "sk-deepseek-test-1234567890") == "sk-de••••••7890")
+
+        try store.saveAPIKey("sk-openai-abc123456789", for: .openai)
+        #expect(store.configuredProviders() == [.deepseek, .openai])
+
+        try store.deleteAPIKey(for: .deepseek)
+        #expect(store.loadAPIKey(for: .deepseek) == nil)
+        #expect(store.loadAPIKey(for: .openai) == "sk-openai-abc123456789")
+
+        try store.deleteAPIKey(for: .openai)
+        #expect(store.configuredProviders().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: credURL.path))
+    }
+
+    @Test("ManagedPiConfigWriter writes isolated settings.json and optional models.json without API keys")
+    func managedPiConfigWriterIsolation() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paper_term_pi_cfg_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        // Seed an unrelated user setting to confirm sync preserves it.
+        let settingsURL = tempDir.appendingPathComponent("settings.json")
+        try #"{"quietStartup":true}"#.write(to: settingsURL, atomically: true, encoding: .utf8)
+
+        try ManagedPiConfigWriter.sync(
+            provider: .deepseek,
+            modelID: "deepseek-flash",
+            customBaseURL: "https://relay.example.com/v1/",
+            to: tempDir
+        )
+
+        let settingsObj = try #require(
+            JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? [String: Any]
+        )
+        #expect(settingsObj["defaultProvider"] as? String == "deepseek")
+        #expect(settingsObj["defaultModel"] as? String == "deepseek-flash")
+        #expect(settingsObj["quietStartup"] as? Bool == true)
+
+        let modelsURL = tempDir.appendingPathComponent("models.json")
+        let modelsObj = try #require(
+            JSONSerialization.jsonObject(with: Data(contentsOf: modelsURL)) as? [String: Any]
+        )
+        let providers = try #require(modelsObj["providers"] as? [String: [String: Any]])
+        #expect(providers["deepseek"]?["baseUrl"] as? String == "https://relay.example.com/v1")
+        #expect(providers["deepseek"]?["apiKey"] == nil)
+
+        // Clearing customBaseURL removes models.json cleanly.
+        try ManagedPiConfigWriter.sync(
+            provider: .deepseek,
+            modelID: nil,
+            customBaseURL: nil,
+            to: tempDir
+        )
+        #expect(!FileManager.default.fileExists(atPath: modelsURL.path))
+    }
+
+    @Test("AgentProviderValidator builds provider-specific 0-token verification requests")
+    func providerValidatorRequestConstruction() throws {
+        let deepseekReq = try #require(
+            AgentProviderValidator.makeVerificationRequest(provider: .deepseek, apiKey: "sk-ds")
+        )
+        #expect(deepseekReq.url?.absoluteString == "https://api.deepseek.com/models")
+        #expect(deepseekReq.value(forHTTPHeaderField: "Authorization") == "Bearer sk-ds")
+
+        let anthropicReq = try #require(
+            AgentProviderValidator.makeVerificationRequest(provider: .anthropic, apiKey: "sk-ant")
+        )
+        #expect(anthropicReq.url?.absoluteString == "https://api.anthropic.com/v1/models")
+        #expect(anthropicReq.value(forHTTPHeaderField: "x-api-key") == "sk-ant")
+        #expect(anthropicReq.value(forHTTPHeaderField: "anthropic-version") == "2023-06-01")
+
+        let googleReq = try #require(
+            AgentProviderValidator.makeVerificationRequest(provider: .google, apiKey: "AIza-test")
+        )
+        #expect(googleReq.url?.absoluteString == "https://generativelanguage.googleapis.com/v1beta/models")
+        #expect(googleReq.value(forHTTPHeaderField: "x-goog-api-key") == "AIza-test")
+
+        let openRouterReq = try #require(
+            AgentProviderValidator.makeVerificationRequest(provider: .openrouter, apiKey: "sk-or")
+        )
+        #expect(openRouterReq.url?.absoluteString == "https://openrouter.ai/api/v1/auth/key")
+        #expect(openRouterReq.value(forHTTPHeaderField: "Authorization") == "Bearer sk-or")
+
+        let customReq = try #require(
+            AgentProviderValidator.makeVerificationRequest(
+                provider: .deepseek,
+                apiKey: "sk-relay",
+                customBaseURL: "https://proxy.example.com/v1///"
+            )
+        )
+        #expect(customReq.url?.absoluteString == "https://proxy.example.com/v1/models")
+
+        #expect(
+            AgentProviderValidator.makeVerificationRequest(
+                provider: .deepseek,
+                apiKey: "sk-bad",
+                customBaseURL: "ftp://invalid.example.com"
+            ) == nil
+        )
+    }
+
+    @Test("AgentLauncher injects managed DeepSeek key via PTY env + --agent-dir without leaking secret in CLI args")
+    func managedLaunchProfileInjectsKeySafely() throws {
+        let store = PaperBridgeStore(sessionID: "managed-deepseek-test")
+        let managedDir = URL(fileURLWithPath: "/tmp/paper_term_managed_agent", isDirectory: true)
+        let secretKey = "sk-super-secret-deepseek-9999"
+        let profile = AgentLaunchProfile(
+            credentialMode: .paperTermManaged,
+            provider: .deepseek,
+            apiKey: secretKey,
+            modelID: "deepseek-flash",
+            managedAgentDir: managedDir,
+            runtimePreference: .bundledPreferred
+        )
+
+        let launch = AgentLauncher.resolveLaunch(
+            kind: .piAgent,
+            workingDirectory: URL(fileURLWithPath: "/tmp"),
+            bridgeStore: store,
+            snapshot: nil,
+            extensionPath: "/tmp/paper-term-zotero.ts",
+            launchProfile: profile,
+            piBinaryPath: "/Applications/PaperTerm.app/Contents/Resources/Runtime/bin/pi"
+        )
+        let cmd = try #require(launch.command)
+        #expect(launch.environment["DEEPSEEK_API_KEY"] == secretKey)
+        #expect(launch.environment["PI_CODING_AGENT_DIR"] == managedDir.path)
+        #expect(cmd.contains("--agent-dir"))
+        #expect(cmd.contains(managedDir.path))
+        #expect(!cmd.contains(secretKey), "Secret API key must NEVER appear in shell command arguments")
+        #expect(!cmd.contains("--model"), "Must never hardcode --model on CLI")
+        #expect(cmd.contains("DEEPSEEK_API_KEY"), "Should preserve managed key across shell rc sourcing")
+
+        // Global mode omits --agent-dir and does not inject managed API keys.
+        let globalProfile = AgentLaunchProfile(
+            credentialMode: .useGlobalPiConfig,
+            provider: .deepseek,
+            apiKey: secretKey,
+            managedAgentDir: managedDir
+        )
+        let globalLaunch = AgentLauncher.resolveLaunch(
+            kind: .piAgent,
+            workingDirectory: URL(fileURLWithPath: "/tmp"),
+            bridgeStore: store,
+            snapshot: nil,
+            extensionPath: "/tmp/paper-term-zotero.ts",
+            launchProfile: globalProfile,
+            piBinaryPath: "/usr/local/bin/pi"
+        )
+        let globalCmd = try #require(globalLaunch.command)
+        #expect(globalLaunch.environment["DEEPSEEK_API_KEY"] == nil)
+        #expect(globalLaunch.environment["PI_CODING_AGENT_DIR"] == nil)
+        #expect(!globalCmd.contains("--agent-dir"))
+    }
+
+    @Test("AgentLauncher honors AgentRuntimePreference between bundled and system pi executables")
+    func runtimePreferenceSelectsBundledVsSystem() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paper_term_runtime_pref_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let bundledPi = tempDir.appendingPathComponent("Runtime/bin/pi")
+        let systemBin = tempDir.appendingPathComponent("sysbin")
+        let systemPi = systemBin.appendingPathComponent("pi")
+        try FileManager.default.createDirectory(
+            at: bundledPi.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: systemBin, withIntermediateDirectories: true)
+        for exe in [bundledPi, systemPi] {
+            try "#!/bin/sh\necho 1.7.0\n".write(to: exe, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: exe.path)
+        }
+
+        let env = [
+            "PAPER_TERM_BUNDLED_PI_BIN": bundledPi.path,
+            "PATH": systemBin.path,
+        ]
+        let bundledFirst = AgentLauncher.findPiBinary(
+            preference: .bundledPreferred,
+            env: env,
+            homeDirectory: tempDir.path,
+            probeLoginShell: false
+        )
+        #expect(bundledFirst == bundledPi.path)
+
+        let systemFirst = AgentLauncher.findPiBinary(
+            preference: .systemPreferred,
+            env: env,
+            homeDirectory: tempDir.path,
+            probeLoginShell: false
+        )
+        #expect(systemFirst == systemPi.path)
+
+        // When system PATH has no pi, systemPreferred cleanly falls back to bundled pi.
+        let fallbackToBundled = AgentLauncher.findPiBinary(
+            preference: .systemPreferred,
+            env: ["PAPER_TERM_BUNDLED_PI_BIN": bundledPi.path, "PATH": "/nonexistent"],
+            homeDirectory: tempDir.path,
+            probeLoginShell: false
+        )
+        #expect(fallbackToBundled == bundledPi.path)
+    }
+
+    @Test("AgentGlobalPiDetector inspects isolated home directory without side effects")
+    func globalPiDetectorReadsIsolatedHome() throws {
+        let tempHome = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paper_term_home_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempHome) }
+        try FileManager.default.createDirectory(at: tempHome, withIntermediateDirectories: true)
+
+        let empty = AgentGlobalPiDetector.detect(homeDirectory: tempHome.path, env: [:])
+        #expect(!empty.hasAnyGlobalConfiguration)
+        #expect(!empty.hasGlobalAuthFile)
+        #expect(empty.detectedEnvProviders.isEmpty)
+
+        let piDir = tempHome.appendingPathComponent(".pi/agent", isDirectory: true)
+        try FileManager.default.createDirectory(at: piDir, withIntermediateDirectories: true)
+        try #"{"deepseek":{"type":"api_key","key":"redacted"}}"#.write(
+            to: piDir.appendingPathComponent("auth.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let populated = AgentGlobalPiDetector.detect(
+            homeDirectory: tempHome.path,
+            env: ["DEEPSEEK_API_KEY": "sk-env"]
+        )
+        #expect(populated.hasAnyGlobalConfiguration)
+        #expect(populated.hasGlobalAuthFile)
+        #expect(populated.detectedEnvProviders == [.deepseek])
     }
 }

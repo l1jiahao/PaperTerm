@@ -106,15 +106,36 @@ This document lists the third-party software, libraries, fonts, and runtime peer
 
 ---
 
-## 5. Runtime Peer Dependency (Not Bundled)
+## 5. Bundled Terminal Fonts (`Contents/Resources/Fonts/`)
 
-- **Package:** [`@earendil-works/pi-coding-agent`](https://github.com/earendil-works/pi) (`pi` CLI, together with peer packages `@earendil-works/pi-tui` and `typebox`)
-- **License:** `MIT`
-- **Relationship:** External optional CLI runtime installed independently by the user (`npm install -g @earendil-works/pi-coding-agent`) and launched in a PTY by `TerminalKit`. `Resources/PiExtension/paper-term-zotero.ts` imports its TypeScript extension API types at runtime when loaded by `pi`. PaperTerm does not bundle or redistribute `pi`.
+- **Family:** [LXGW WenKai Mono](https://github.com/lxgw/LxgwWenKai) (`LXGWWenKaiMono-Regular.ttf`, `LXGWWenKaiMono-Medium.ttf`)
+- **Version:** `v1.501`
+- **License:** `OFL-1.1` (SIL Open Font License, Version 1.1 — reproduced at the end of this document)
+- **Copyright:** `Copyright 2020-2024 LXGW (lxgw) & Fontworks Inc. (Klee One)`
+- **Reserved Font Names:** `"LXGW WenKai"`, `"LXGW WenKai Mono"`, `"Klee"`
+- **Usage:** Embedded in `PaperTerm.app/Contents/Resources/Fonts/` and registered process-locally via `ATSApplicationFontsPath` for out-of-the-box CJK + Latin terminal typography.
 
 ---
 
-## 6. Reproduced License Texts
+## 6. Bundled Standalone Agent Runtime (`Contents/Resources/Runtime/`)
+
+### 6.1 Node.js Runtime (`Runtime/bin/node`)
+
+- **Project:** [Node.js](https://nodejs.org/)
+- **Version:** `22.24.0`
+- **License:** `MIT` (plus included V8 BSD-3-Clause, libuv MIT, OpenSSL Apache-2.0, ICU Unicode-3.0, and zlib components per upstream Node.js `LICENSE`)
+- **Usage:** Standalone macOS executable bundled inside `PaperTerm.app/Contents/Resources/Runtime/bin/node` to run the bundled `pi` CLI without requiring a system Node.js installation.
+
+### 6.2 `@earendil-works/pi-coding-agent` (`Runtime/pi-agent/`)
+
+- **Package:** [`@earendil-works/pi-coding-agent`](https://github.com/earendil-works/pi) (`pi` CLI, together with `@earendil-works/pi-ai`, `@earendil-works/pi-agent-core`, `@earendil-works/pi-tui`, and transitive npm dependencies)
+- **Version:** `1.7.0`
+- **License:** `MIT`
+- **Usage:** Bundled inside `PaperTerm.app/Contents/Resources/Runtime/pi-agent/` and launched in a PTY by `TerminalKit` (users may also opt into a system-installed `pi` in Settings). `Resources/PiExtension/paper-term-zotero.ts` loads into `pi` at runtime.
+
+---
+
+## 7. Reproduced License Texts
 
 ### MIT License (Applies to `libghostty-spm`, `ghostty`, `DisplayLink`, `brotli`, `lcms2`, `Symbols Nerd Font`, and `pi`)
 

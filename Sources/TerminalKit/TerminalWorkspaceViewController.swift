@@ -191,8 +191,13 @@ public enum TerminalFontConfigurationBuilder {
         )
     }
 
+    @MainActor
+    private static var nativeBoldFaceCache: [String: Bool] = [:]
+    @MainActor
+    private static var nativeMediumFaceCache: [String: Bool] = [:]
+
     /// Resolves font families and queries CoreText automatically for native Bold / Medium faces
-    /// whenever `hasNativeBold` or `hasNativeMedium` is not explicitly supplied.
+    /// only when `boldEmphasis.usesColorAccent` actually needs them (skipping CoreText lookups in `.classic` mode).
     @MainActor
     public static func build(
         fontSize: Float,
@@ -203,6 +208,18 @@ public enum TerminalFontConfigurationBuilder {
         hasNativeMedium: Bool? = nil,
         defaultPrimaryWhenOnlyCJK: String = defaultPrimaryFallbackForCJKOnly
     ) -> TerminalFontConfigurationSpec {
+        guard boldEmphasis.usesColorAccent else {
+            return resolve(
+                fontSize: fontSize,
+                primaryFontFamily: primaryFontFamily,
+                cjkFallbackFontFamily: cjkFallbackFontFamily,
+                boldEmphasis: boldEmphasis,
+                hasNativeBold: hasNativeBold,
+                hasNativeMedium: hasNativeMedium,
+                defaultPrimaryWhenOnlyCJK: defaultPrimaryWhenOnlyCJK
+            )
+        }
+
         let normalizedPrimary = normalizeFontFamily(primaryFontFamily)
         let normalizedCJK = normalizeFontFamily(cjkFallbackFontFamily)
         let effectivePrimary: String? =
@@ -226,6 +243,8 @@ public enum TerminalFontConfigurationBuilder {
         let resolvedNativeMedium: Bool? =
             if let hasNativeMedium {
                 hasNativeMedium
+            } else if resolvedNativeBold == true {
+                false
             } else if let effectivePrimary {
                 hasNativeMediumFace(forFamily: effectivePrimary)
             } else {
@@ -257,11 +276,12 @@ public enum TerminalFontConfigurationBuilder {
     }
 
     /// Returns `true` when `family` provides a native CoreText Bold face (`kCTFontTraitBold`),
-    /// matching Ghostty's `font.discovery.CoreText.discover` lookup.
-    /// Fonts returning `false` (such as `LXGW WenKai Mono` or `Monaco`) automatically receive
-    /// Ghostty's CoreText synthetic bold rendering when `font-style-bold` is left unset.
+    /// matching Ghostty's `font.discovery.CoreText.discover` lookup. Results are cached per family.
     @MainActor
     public static func hasNativeBoldFace(forFamily family: String) -> Bool {
+        if let cached = nativeBoldFaceCache[family] {
+            return cached
+        }
         let attributes: [CFString: Any] = [
             kCTFontFamilyNameAttribute: family,
             kCTFontTraitsAttribute: [
@@ -270,30 +290,41 @@ public enum TerminalFontConfigurationBuilder {
         ]
         let descriptor = CTFontDescriptorCreateWithAttributes(attributes as CFDictionary)
         let collection = CTFontCollectionCreateWithFontDescriptors([descriptor] as CFArray, nil)
-        guard let matches = CTFontCollectionCreateMatchingFontDescriptors(collection) as? [CTFontDescriptor] else {
-            return false
+        let result: Bool
+        if let matches = CTFontCollectionCreateMatchingFontDescriptors(collection) as? [CTFontDescriptor] {
+            result = !matches.isEmpty
+        } else {
+            result = false
         }
-        return !matches.isEmpty
+        nativeBoldFaceCache[family] = result
+        return result
     }
 
     /// Returns `true` when `family` provides an upright native CoreText `"Medium"` face,
-    /// matching Ghostty's `font-style-bold = Medium` CoreText lookup.
+    /// matching Ghostty's `font-style-bold = Medium` CoreText lookup. Results are cached per family.
     @MainActor
     public static func hasNativeMediumFace(forFamily family: String) -> Bool {
+        if let cached = nativeMediumFaceCache[family] {
+            return cached
+        }
         let attributes: [CFString: Any] = [
             kCTFontFamilyNameAttribute: family,
             kCTFontStyleNameAttribute: "Medium",
         ]
         let descriptor = CTFontDescriptorCreateWithAttributes(attributes as CFDictionary)
         let collection = CTFontCollectionCreateWithFontDescriptors([descriptor] as CFArray, nil)
-        guard let matches = CTFontCollectionCreateMatchingFontDescriptors(collection) as? [CTFontDescriptor] else {
-            return false
+        let result: Bool
+        if let matches = CTFontCollectionCreateMatchingFontDescriptors(collection) as? [CTFontDescriptor] {
+            result = matches.contains { matched in
+                let traits = CTFontDescriptorCopyAttribute(matched, kCTFontTraitsAttribute) as? [CFString: Any]
+                let rawSymbolic = (traits?[kCTFontSymbolicTrait] as? UInt32) ?? 0
+                return !CTFontSymbolicTraits(rawValue: rawSymbolic).contains(.traitItalic)
+            }
+        } else {
+            result = false
         }
-        return matches.contains { matched in
-            let traits = CTFontDescriptorCopyAttribute(matched, kCTFontTraitsAttribute) as? [CFString: Any]
-            let rawSymbolic = (traits?[kCTFontSymbolicTrait] as? UInt32) ?? 0
-            return !CTFontSymbolicTraits(rawValue: rawSymbolic).contains(.traitItalic)
-        }
+        nativeMediumFaceCache[family] = result
+        return result
     }
 
     @MainActor
@@ -391,8 +422,18 @@ public final class TerminalWorkspaceViewController: NSViewController {
     public var onRequestOpenSettings: (() -> Void)?
     public var onReadingModeChanged: ((AgentReadingMode) -> Void)?
     public var onTerminalAppearanceChanged: ((TerminalAppearanceMode) -> Void)?
+    public var onFallbackCopyWhenNoSelection: (() -> Bool)? {
+        didSet {
+            for session in sessions {
+                session.onFallbackCopyWhenNoSelection = onFallbackCopyWhenNoSelection
+            }
+        }
+    }
     public var defaultStartupTabKind: TerminalSessionKind = .piAgent
+    public var deferInitialTabUntilReady: Bool = false
     public var workspaceDirectoryProvider: (() -> URL)?
+    public var launchProfileProvider: (() -> AgentLaunchProfile)?
+    public var runtimePreference: AgentRuntimePreference = .bundledPreferred
     public private(set) var currentReadingMode: AgentReadingMode
     public private(set) var currentAppearanceMode: TerminalAppearanceMode
     public private(set) var currentLanguageMode: AppLanguageMode
@@ -405,8 +446,10 @@ public final class TerminalWorkspaceViewController: NSViewController {
     private let agentModeFileURL: URL
     private let terminalController: TerminalController
     private var currentFontSize: Float
+    private var lastAppliedFontSpec: TerminalFontConfigurationSpec
     private var latestSnapshot: PaperContextSnapshot?
     private var sessions: [TerminalTabSession] = []
+    private var tabPillViews: [UUID: AgentTabPillView] = [:]
     private var activeSessionID: UUID?
 
     private static let lightTerminalBgHex = "#FFFFFF"
@@ -483,6 +526,7 @@ public final class TerminalWorkspaceViewController: NSViewController {
             cjkFallbackFontFamily: self.currentCJKFallbackFontFamily,
             boldEmphasis: self.currentBoldEmphasis
         )
+        self.lastAppliedFontSpec = initialFontSpec
         self.terminalController = Self.makeTerminalController(
             appearance: initialAppearanceMode,
             fontSpec: initialFontSpec,
@@ -631,6 +675,8 @@ public final class TerminalWorkspaceViewController: NSViewController {
             cjkFallbackFontFamily: currentCJKFallbackFontFamily,
             boldEmphasis: currentBoldEmphasis
         )
+        guard spec != lastAppliedFontSpec else { return }
+        lastAppliedFontSpec = spec
         let config = TerminalFontConfigurationBuilder.makeTerminalConfiguration(from: spec)
         terminalController.setTerminalConfiguration(config)
     }
@@ -732,9 +778,26 @@ public final class TerminalWorkspaceViewController: NSViewController {
 
     override public func viewDidAppear() {
         super.viewDidAppear()
-        if sessions.isEmpty {
-            openTab(kind: defaultStartupTabKind, focusAfterOpen: true)
+        if sessions.isEmpty && !deferInitialTabUntilReady {
+            openTab(kind: defaultStartupTabKind, focusAfterOpen: true, focusTrigger: .initialLaunch)
         }
+    }
+
+    public func ensureInitialTabOpened(focusAfterOpen: Bool = true) {
+        deferInitialTabUntilReady = false
+        if sessions.isEmpty {
+            openTab(kind: defaultStartupTabKind, focusAfterOpen: focusAfterOpen, focusTrigger: .initialLaunch)
+        }
+    }
+
+    /// Replaces open `pi` agent tabs with a fresh `pi` tab so updated API keys, provider settings,
+    /// or runtime preferences take effect immediately without losing user Shell tabs.
+    public func restartAgentSessions(focusAfterOpen: Bool = true) {
+        let agentSessionIDs = sessions.filter { $0.kind == .piAgent }.map(\.id)
+        for id in agentSessionIDs {
+            closeSession(id: id)
+        }
+        _ = openTab(kind: .piAgent, focusAfterOpen: focusAfterOpen, focusTrigger: .explicitUserRequest)
     }
 
     public func updatePaperContext(_ snapshot: PaperContextSnapshot?) {
@@ -742,8 +805,14 @@ public final class TerminalWorkspaceViewController: NSViewController {
     }
 
     @discardableResult
-    public func openTab(kind: TerminalSessionKind, focusAfterOpen: Bool = true) -> TerminalTabSession {
+    public func openTab(
+        kind: TerminalSessionKind,
+        focusAfterOpen: Bool = true,
+        focusTrigger: TerminalAutoFocusTrigger = .explicitUserRequest
+    ) -> TerminalTabSession {
         let workspaceDir = workspaceDirectoryProvider?() ?? AgentLauncher.defaultAgentWorkspaceDirectory()
+        let profile = launchProfileProvider?()
+        let pref = profile?.runtimePreference ?? runtimePreference
         let launch = AgentLauncher.resolveLaunch(
             kind: kind,
             workingDirectory: workspaceDir,
@@ -753,7 +822,9 @@ public final class TerminalWorkspaceViewController: NSViewController {
             readingMode: currentReadingMode,
             terminalAppearance: currentAppearanceMode,
             languageMode: currentLanguageMode,
-            agentModeFileURL: agentModeFileURL
+            agentModeFileURL: agentModeFileURL,
+            launchProfile: profile,
+            piBinaryPath: kind == .piAgent ? AgentLauncher.findPiBinaryCached(preference: pref) : nil
         )
         let session = TerminalTabSession(launch: launch, controller: terminalController)
         session.terminalView.appearance = NSAppearance(named: currentAppearanceMode.isDark ? .darkAqua : .aqua)
@@ -766,10 +837,13 @@ public final class TerminalWorkspaceViewController: NSViewController {
         session.onRequestJumpToPage = { [weak self] pageIndex in
             self?.onRequestJumpToPage?(pageIndex)
         }
+        session.onFallbackCopyWhenNoSelection = { [weak self] in
+            self?.onFallbackCopyWhenNoSelection?() ?? false
+        }
 
         sessions.append(session)
         attachSessionView(session)
-        selectSession(id: session.id, focusTerminal: focusAfterOpen)
+        selectSession(id: session.id, focusTerminal: focusAfterOpen, focusTrigger: focusTrigger)
         return session
     }
 
@@ -813,7 +887,11 @@ public final class TerminalWorkspaceViewController: NSViewController {
         ])
     }
 
-    private func selectSession(id: UUID, focusTerminal: Bool) {
+    private func selectSession(
+        id: UUID,
+        focusTerminal: Bool,
+        focusTrigger: TerminalAutoFocusTrigger = .explicitUserRequest
+    ) {
         activeSessionID = id
         for session in sessions {
             let isSelected = session.id == id
@@ -822,10 +900,28 @@ public final class TerminalWorkspaceViewController: NSViewController {
         }
         rebuildTabStrip()
         if focusTerminal, let selected = activeSession {
-            DispatchQueue.main.async {
-                _ = selected.focus()
+            focusSessionIfAllowed(selected, trigger: focusTrigger)
+            DispatchQueue.main.async { [weak self, weak selected] in
+                guard let self, let selected, self.activeSession?.id == selected.id else { return }
+                self.focusSessionIfAllowed(selected, trigger: focusTrigger)
             }
         }
+    }
+
+    private func focusSessionIfAllowed(_ session: TerminalTabSession, trigger: TerminalAutoFocusTrigger) {
+        let window = view.window
+        let env = TerminalFocusEnvironment(
+            hasActiveTerminalSession: true,
+            isWindowAttached: window != nil,
+            hasAttachedSheet: window?.attachedSheet != nil,
+            isEditingTextInput: TerminalFocusPolicy.isResponderEditingTextInput(window?.firstResponder),
+            isPDFSearchFieldFocused: false,
+            isTerminalAlreadyFocused: isTerminalFocused && activeSession?.id == session.id
+        )
+        guard TerminalFocusPolicy.shouldFocusTerminal(trigger: trigger, environment: env) else {
+            return
+        }
+        _ = session.focus()
     }
 
     private func closeSession(id: UUID) {
@@ -1033,30 +1129,51 @@ public final class TerminalWorkspaceViewController: NSViewController {
     private func rebuildTabStrip() {
         let isDark = currentAppearanceMode.isDark
         let isChinese = currentLanguageMode.resolvedIsChinese
-        for subview in tabsStack.arrangedSubviews {
-            tabsStack.removeArrangedSubview(subview)
-            subview.removeFromSuperview()
+        let liveIDs = Set(sessions.map(\.id))
+
+        // Remove pills for closed tabs only.
+        for (id, pill) in tabPillViews where !liveIDs.contains(id) {
+            tabsStack.removeArrangedSubview(pill)
+            pill.removeFromSuperview()
+            tabPillViews.removeValue(forKey: id)
         }
-        for session in sessions {
-            let pill = AgentTabPillView(
-                session: session,
-                isActive: session.id == activeSessionID,
-                isDark: isDark,
-                isChinese: isChinese,
-                onSelect: { [weak self] in
-                    self?.selectSession(id: session.id, focusTerminal: true)
-                },
-                onClose: { [weak self] in
-                    self?.closeSession(id: session.id)
-                },
-                onNewPiTab: { [weak self] in
-                    _ = self?.openTab(kind: .piAgent, focusAfterOpen: true)
-                },
-                onNewShellTab: { [weak self] in
-                    _ = self?.openTab(kind: .shell, focusAfterOpen: true)
+
+        // Update existing pills in-place (preserving NSGlassEffectView instances) and insert new ones.
+        for (idx, session) in sessions.enumerated() {
+            let isActive = session.id == activeSessionID
+            if let existing = tabPillViews[session.id] {
+                existing.update(
+                    session: session,
+                    isActive: isActive,
+                    isDark: isDark,
+                    isChinese: isChinese
+                )
+            } else {
+                let pill = AgentTabPillView(
+                    session: session,
+                    isActive: isActive,
+                    isDark: isDark,
+                    isChinese: isChinese,
+                    onSelect: { [weak self] in
+                        self?.selectSession(id: session.id, focusTerminal: true)
+                    },
+                    onClose: { [weak self] in
+                        self?.closeSession(id: session.id)
+                    },
+                    onNewPiTab: { [weak self] in
+                        _ = self?.openTab(kind: .piAgent, focusAfterOpen: true)
+                    },
+                    onNewShellTab: { [weak self] in
+                        _ = self?.openTab(kind: .shell, focusAfterOpen: true)
+                    }
+                )
+                tabPillViews[session.id] = pill
+                if idx < tabsStack.arrangedSubviews.count {
+                    tabsStack.insertArrangedSubview(pill, at: idx)
+                } else {
+                    tabsStack.addArrangedSubview(pill)
                 }
-            )
-            tabsStack.addArrangedSubview(pill)
+            }
         }
     }
 
@@ -1278,11 +1395,17 @@ private final class AgentTabPillView: NSView {
     private let onClose: () -> Void
     private let onNewPiTab: () -> Void
     private let onNewShellTab: () -> Void
-    private let isActive: Bool
-    private let isDark: Bool
-    private let isChinese: Bool
-    private let closeBtn = NSButton()
+    private var isActive: Bool
+    private var isDark: Bool
+    private var isChinese: Bool
+    private let glassHost = TerminalGlassPill(cornerRadius: 16)
     private let inactiveHoverBackground = NSView()
+    private let dot = NSView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let badgeLabel = NSTextField(labelWithString: "")
+    private let closeBtn = NSButton()
+    private let progressTrack = NSView()
+    private var progressWidthConstraint: NSLayoutConstraint?
     private var isHovered = false
 
     init(
@@ -1305,11 +1428,94 @@ private final class AgentTabPillView: NSView {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
 
+        inactiveHoverBackground.translatesAutoresizingMaskIntoConstraints = false
+        inactiveHoverBackground.wantsLayer = true
+        inactiveHoverBackground.layer?.cornerRadius = 16
+        inactiveHoverBackground.layer?.backgroundColor = NSColor.clear.cgColor
+
+        addSubview(glassHost)
+        addSubview(inactiveHoverBackground)
+
+        dot.translatesAutoresizingMaskIntoConstraints = false
+        dot.wantsLayer = true
+        dot.layer?.cornerRadius = 3.25
+
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.lineBreakMode = .byTruncatingTail
+
+        badgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        badgeLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+
+        closeBtn.translatesAutoresizingMaskIntoConstraints = false
+        closeBtn.isBordered = false
+        closeBtn.wantsLayer = true
+        closeBtn.layer?.cornerRadius = 8
+        closeBtn.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close Tab")?
+            .withSymbolConfiguration(.init(pointSize: 8.5, weight: .semibold))
+        closeBtn.target = self
+        closeBtn.action = #selector(handleClose)
+
+        let stack = NSStackView(views: [dot, titleLabel, badgeLabel, closeBtn])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 7
+        addSubview(stack)
+
+        progressTrack.translatesAutoresizingMaskIntoConstraints = false
+        progressTrack.wantsLayer = true
+        progressTrack.layer?.backgroundColor = NSColor.systemAmberFallback.cgColor
+        progressTrack.isHidden = true
+        addSubview(progressTrack)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 32),
+
+            glassHost.topAnchor.constraint(equalTo: topAnchor),
+            glassHost.bottomAnchor.constraint(equalTo: bottomAnchor),
+            glassHost.leadingAnchor.constraint(equalTo: leadingAnchor),
+            glassHost.trailingAnchor.constraint(equalTo: trailingAnchor),
+
+            inactiveHoverBackground.topAnchor.constraint(equalTo: topAnchor),
+            inactiveHoverBackground.bottomAnchor.constraint(equalTo: bottomAnchor),
+            inactiveHoverBackground.leadingAnchor.constraint(equalTo: leadingAnchor),
+            inactiveHoverBackground.trailingAnchor.constraint(equalTo: trailingAnchor),
+
+            dot.widthAnchor.constraint(equalToConstant: 6.5),
+            dot.heightAnchor.constraint(equalToConstant: 6.5),
+
+            closeBtn.widthAnchor.constraint(equalToConstant: 16),
+            closeBtn.heightAnchor.constraint(equalToConstant: 16),
+
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            progressTrack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            progressTrack.bottomAnchor.constraint(equalTo: bottomAnchor),
+            progressTrack.heightAnchor.constraint(equalToConstant: 2),
+        ])
+
+        update(session: session, isActive: isActive, isDark: isDark, isChinese: isChinese)
+    }
+
+    @available(*, unavailable)
+    required init?(coder _: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func update(session: TerminalTabSession, isActive: Bool, isDark: Bool, isChinese: Bool) {
+        self.isActive = isActive
+        self.isDark = isDark
+        self.isChinese = isChinese
+
         let status = session.tracker.status
         let hasAttention = session.tracker.hasUnreadAttention && !isActive
+        let showGlass = isActive || hasAttention
 
-        let contentHost: NSView
-        if isActive || hasAttention {
+        glassHost.isHidden = !showGlass
+        inactiveHoverBackground.isHidden = showGlass
+        if showGlass {
             let tint: NSColor
             if hasAttention {
                 tint = NSColor.systemOrange.withAlphaComponent(isDark ? 0.26 : 0.18)
@@ -1318,41 +1524,16 @@ private final class AgentTabPillView: NSView {
             } else {
                 tint = NSColor.white.withAlphaComponent(0.34)
             }
-            let pillHost = TerminalGlassPill(cornerRadius: 16, tintColor: tint, isDark: isDark)
-            addSubview(pillHost)
-            NSLayoutConstraint.activate([
-                pillHost.topAnchor.constraint(equalTo: topAnchor),
-                pillHost.bottomAnchor.constraint(equalTo: bottomAnchor),
-                pillHost.leadingAnchor.constraint(equalTo: leadingAnchor),
-                pillHost.trailingAnchor.constraint(equalTo: trailingAnchor),
-                heightAnchor.constraint(equalToConstant: 32),
-            ])
-            contentHost = pillHost.bodyView
-        } else {
-            // Inactive tabs stay flat and quiet so the active Liquid Glass tab owns visual focus.
-            inactiveHoverBackground.translatesAutoresizingMaskIntoConstraints = false
-            inactiveHoverBackground.wantsLayer = true
-            inactiveHoverBackground.layer?.cornerRadius = 16
-            inactiveHoverBackground.layer?.backgroundColor = NSColor.clear.cgColor
-            addSubview(inactiveHoverBackground)
-            NSLayoutConstraint.activate([
-                inactiveHoverBackground.topAnchor.constraint(equalTo: topAnchor),
-                inactiveHoverBackground.bottomAnchor.constraint(equalTo: bottomAnchor),
-                inactiveHoverBackground.leadingAnchor.constraint(equalTo: leadingAnchor),
-                inactiveHoverBackground.trailingAnchor.constraint(equalTo: trailingAnchor),
-                heightAnchor.constraint(equalToConstant: 32),
-            ])
-            contentHost = inactiveHoverBackground
+            glassHost.applyAppearance(isDark: isDark, tintOverride: tint)
         }
 
-        let dot = NSView()
-        dot.translatesAutoresizingMaskIntoConstraints = false
-        dot.wantsLayer = true
-        dot.layer?.cornerRadius = 3.25
-        dot.layer?.backgroundColor = Self.statusColor(for: status, isDark: isDark).cgColor
+        let statusColor = Self.statusColor(for: status, isDark: isDark)
+        dot.layer?.backgroundColor = statusColor.cgColor
 
-        let titleLabel = NSTextField(labelWithString: Self.truncate(session.displayTitle, limit: 18))
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        let truncatedTitle = Self.truncate(session.displayTitle, limit: 18)
+        if titleLabel.stringValue != truncatedTitle {
+            titleLabel.stringValue = truncatedTitle
+        }
         titleLabel.font = .systemFont(ofSize: 12, weight: isActive ? .medium : .regular)
         if isDark {
             titleLabel.textColor =
@@ -1361,71 +1542,35 @@ private final class AgentTabPillView: NSView {
             titleLabel.textColor =
                 isActive ? NSColor(calibratedWhite: 0.12, alpha: 0.94) : NSColor(calibratedWhite: 0.28, alpha: 0.68)
         }
-        titleLabel.lineBreakMode = .byTruncatingTail
-
-        var arranged: [NSView] = [dot, titleLabel]
 
         if status != .idle {
-            let badgeLabel = NSTextField(labelWithString: status.badgeLabel(isChinese: isChinese))
-            badgeLabel.translatesAutoresizingMaskIntoConstraints = false
-            badgeLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
-            badgeLabel.textColor = Self.statusColor(for: status, isDark: isDark)
-            arranged.append(badgeLabel)
+            badgeLabel.stringValue = status.badgeLabel(isChinese: isChinese)
+            badgeLabel.textColor = statusColor
+            badgeLabel.isHidden = false
+        } else {
+            badgeLabel.isHidden = true
         }
 
-        closeBtn.translatesAutoresizingMaskIntoConstraints = false
-        closeBtn.isBordered = false
-        closeBtn.wantsLayer = true
-        closeBtn.layer?.cornerRadius = 8
         let closeTitle = isChinese ? "关闭标签页" : "Close Tab"
-        closeBtn.toolTip = closeTitle
-        closeBtn.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: closeTitle)?
-            .withSymbolConfiguration(.init(pointSize: 8.5, weight: .semibold))
-        closeBtn.target = self
-        closeBtn.action = #selector(handleClose)
-        arranged.append(closeBtn)
-        updateHoverStyle()
-
-        let stack = NSStackView(views: arranged)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.orientation = .horizontal
-        stack.alignment = .centerY
-        stack.spacing = 7
-
-        contentHost.addSubview(stack)
-        NSLayoutConstraint.activate([
-            dot.widthAnchor.constraint(equalToConstant: 6.5),
-            dot.heightAnchor.constraint(equalToConstant: 6.5),
-
-            closeBtn.widthAnchor.constraint(equalToConstant: 16),
-            closeBtn.heightAnchor.constraint(equalToConstant: 16),
-
-            stack.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor, constant: 12),
-            stack.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor, constant: -8),
-            stack.centerYAnchor.constraint(equalTo: contentHost.centerYAnchor),
-        ])
-
-        if case .working(let progress, _) = status, let progress {
-            let progressTrack = NSView()
-            progressTrack.translatesAutoresizingMaskIntoConstraints = false
-            progressTrack.wantsLayer = true
-            progressTrack.layer?.backgroundColor = NSColor.systemAmberFallback.cgColor
-            contentHost.addSubview(progressTrack)
-            NSLayoutConstraint.activate([
-                progressTrack.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor, constant: 12),
-                progressTrack.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor),
-                progressTrack.heightAnchor.constraint(equalToConstant: 2),
-                progressTrack.widthAnchor.constraint(
-                    equalTo: contentHost.widthAnchor,
-                    multiplier: CGFloat(min(max(progress, 0.08), 0.90))
-                ),
-            ])
+        if closeBtn.toolTip != closeTitle {
+            closeBtn.toolTip = closeTitle
         }
-    }
 
-    @available(*, unavailable)
-    required init?(coder _: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
+        progressWidthConstraint?.isActive = false
+        progressWidthConstraint = nil
+        if case .working(let progress, _) = status, let progress {
+            progressTrack.isHidden = false
+            let constraint = progressTrack.widthAnchor.constraint(
+                equalTo: widthAnchor,
+                multiplier: CGFloat(min(max(progress, 0.08), 0.90))
+            )
+            constraint.isActive = true
+            progressWidthConstraint = constraint
+        } else {
+            progressTrack.isHidden = true
+        }
+
+        updateHoverStyle()
     }
 
     override func updateTrackingAreas() {

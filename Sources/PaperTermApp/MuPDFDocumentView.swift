@@ -17,6 +17,12 @@ public struct PDFImageRegionSelection: Sendable, Equatable {
     }
 }
 
+public enum PDFPointerInteractionOutcome: Sendable, Equatable {
+    case textSelection
+    case imageRegionCaptured
+    case canvasClick
+}
+
 @MainActor
 public final class MuPDFDocumentView: NSView {
     public var onCurrentPageChanged: ((Int) -> Void)?
@@ -29,6 +35,7 @@ public final class MuPDFDocumentView: NSView {
     public var onImageRegionModeChanged: ((Bool) -> Void)?
     public var onPointerModeChanged: ((PDFPointerMode) -> Void)?
     public var onOpenDroppedPDF: ((URL) -> Void)?
+    public var onDidFinishPointerInteraction: ((PDFPointerInteractionOutcome) -> Void)?
 
     public private(set) var pipeline: MuPDFRenderPipeline?
     public private(set) var zoomScale: CGFloat = 1.0
@@ -55,7 +62,7 @@ public final class MuPDFDocumentView: NSView {
     public var isDarkReadingMode: Bool = false {
         didSet {
             guard isDarkReadingMode != oldValue else { return }
-            invalidateAllRenders()
+            handleDarkReadingModeChanged()
         }
     }
     public var imageCaptureDPI: CGFloat = 150.0
@@ -67,7 +74,15 @@ public final class MuPDFDocumentView: NSView {
     }
 
     public var searchHits: [PDFSearchHit] = [] {
-        didSet { needsDisplay = true }
+        didSet {
+            var grouped: [Int: [(index: Int, hit: PDFSearchHit)]] = [:]
+            grouped.reserveCapacity(min(searchHits.count, 64))
+            for (idx, hit) in searchHits.enumerated() {
+                grouped[hit.pageIndex, default: []].append((idx, hit))
+            }
+            searchHitsByPage = grouped
+            needsDisplay = true
+        }
     }
 
     public var activeSearchHitIndex: Int? {
@@ -79,13 +94,34 @@ public final class MuPDFDocumentView: NSView {
     private let bottomPadding: CGFloat = 64
     private let horizontalPadding: CGFloat = 28
     private let tilePixelSize: Int = 512
+    private let maxCachedBitmapPageRadius: Int = 8
+
+    private static let lightCanvasCGColor = NSColor(calibratedRed: 0.935, green: 0.94, blue: 0.955, alpha: 1.0).cgColor
+    private static let darkCanvasCGColor = NSColor(calibratedRed: 0.08, green: 0.085, blue: 0.10, alpha: 1.0).cgColor
+    private static let lightPaperCGColor = NSColor.white.cgColor
+    private static let darkPaperCGColor = NSColor(calibratedRed: 0.12, green: 0.125, blue: 0.145, alpha: 1.0).cgColor
+    private static let lightBorderCGColor = NSColor.black.withAlphaComponent(0.08).cgColor
+    private static let darkBorderCGColor = NSColor.white.withAlphaComponent(0.10).cgColor
+    private static let lightDropEdgeCGColor = NSColor.black.withAlphaComponent(0.065).cgColor
+    private static let darkDropEdgeCGColor = NSColor.black.withAlphaComponent(0.32).cgColor
+    private static let activeHitCGColor = NSColor.systemOrange.withAlphaComponent(0.50).cgColor
+    private static let passiveHitCGColor = NSColor.systemYellow.withAlphaComponent(0.38).cgColor
 
     private var pageFrames: [CGRect] = []
-    private var lastVisibleBitmaps: [Int: CGImage] = [:]
+    private var maxUnscaledPageWidth: CGFloat = 0
+    private var searchHitsByPage: [Int: [(index: Int, hit: PDFSearchHit)]] = [:]
+    private var lastVisibleBitmaps: [Int: (inverted: Bool, image: CGImage)] = [:]
     private var exactPageBitmaps: [Int: (scaleBucket: Int, inverted: Bool, image: CGImage)] = [:]
-    private var tileBitmaps: [PDFTileKey: CGImage] = [:]
-    private var inFlightPageTasks: [Int: Task<Void, Never>] = [:]
+    private var tileBitmapsByPage: [Int: [PDFTileKey: CGImage]] = [:]
+    private var inFlightPageTasks: [Int: (scaleBucket: Int, inverted: Bool, task: Task<Void, Never>)] = [:]
     private var inFlightTileTasks: [PDFTileKey: Task<Void, Never>] = [:]
+    private var lastViewportMinY: CGFloat = 0
+    private var scrollDirection: Int = 1
+    private var scrollVelocityClassifier = PDFScrollVelocityClassifier()
+    private var ballisticSettleTask: Task<Void, Never>?
+    private var lastScrollHoverCheckTime: TimeInterval = 0
+    private var lastZoomTimestamp: TimeInterval = 0
+    private var zoomRenderDebounceTask: Task<Void, Never>?
 
     private struct PendingSmartDrag {
         let initialEvent: NSEvent
@@ -96,6 +132,8 @@ public final class MuPDFDocumentView: NSView {
 
     private var dragSelectionPage: Int?
     private var dragAnchorPagePoint: CGPoint?
+    private var didDragTextSelection: Bool = false
+    private var lastTextSelectionClickCount: Int = 0
     private var pendingSmartDrag: PendingSmartDrag?
     private var currentSelection: PDFSelectionResult?
     private var selectionTask: Task<Void, Never>?
@@ -142,18 +180,41 @@ public final class MuPDFDocumentView: NSView {
     public var currentSelectionResult: PDFSelectionResult? { currentSelection }
     public var currentImageRegionSelection: PDFImageRegionSelection? { currentImageRegion }
 
-    public func load(pipeline: MuPDFRenderPipeline) {
+    /// Normalized vertical position (0...1) of the active text selection on its page, for disambiguating
+    /// repeated terms in `PaperSelectionContextExtractor`.
+    public var currentSelectionAnchorYRatio: Double? {
+        guard let selection = currentSelection,
+            let firstRect = selection.rects.first,
+            let pipeline,
+            selection.pageIndex >= 0,
+            selection.pageIndex < pipeline.pageSizes.count
+        else {
+            return nil
+        }
+        let pageH = max(1.0, pipeline.pageSizes[selection.pageIndex].height)
+        let midY = (firstRect.y0 + firstRect.y1) * 0.5
+        return min(max(Double(midY / pageH), 0.0), 1.0)
+    }
+
+    public func load(
+        pipeline: MuPDFRenderPipeline,
+        initialZoomScale: CGFloat? = nil,
+        initialPage: Int? = nil
+    ) {
         cancelAllTasks()
         self.pipeline = pipeline
+        self.maxUnscaledPageWidth = pipeline.pageSizes.reduce(0) { max($0, $1.width) }
         self.lastVisibleBitmaps.removeAll()
         self.exactPageBitmaps.removeAll()
-        self.tileBitmaps.removeAll()
+        self.tileBitmapsByPage.removeAll()
         self.cachedTextLineRects.removeAll()
         self.textLineOrder.removeAll()
         self.currentSelection = nil
         self.currentImageRegion = nil
         self.dragSelectionPage = nil
         self.dragAnchorPagePoint = nil
+        self.didDragTextSelection = false
+        self.lastTextSelectionClickCount = 0
         self.pendingSmartDrag = nil
         self.isDraggingImageRegion = false
         self.isImageRegionMode = false
@@ -162,10 +223,48 @@ public final class MuPDFDocumentView: NSView {
         self.regionMarqueeView.hide()
         self.searchHits = []
         self.activeSearchHitIndex = nil
-        self.currentPageIndex = 0
-        fitToWidth()
-        prefetchTextLineRectsIfNeeded(for: 0)
-        onCurrentPageChanged?(0)
+        self.lastViewportMinY = 0
+        self.scrollDirection = 1
+        self.scrollVelocityClassifier.reset()
+        self.lastZoomTimestamp = 0
+
+        let targetPage: Int
+        if let initialPage, pipeline.pageCount > 0 {
+            targetPage = min(max(0, initialPage), pipeline.pageCount - 1)
+        } else {
+            targetPage = 0
+        }
+        self.currentPageIndex = targetPage
+
+        // Compute target scale & layout BEFORE scheduling any renders so opening directly to p.320
+        // or a fixed zoom preset never wastes renders on pages 0..2 at Fit-Width.
+        let resolvedScale: CGFloat
+        if let initialZoomScale {
+            resolvedScale = min(max(initialZoomScale, 0.25), 6.0)
+        } else if !pipeline.pageSizes.isEmpty, let scrollView = enclosingScrollView {
+            let availableWidth = max(200, scrollView.contentView.bounds.width - horizontalPadding * 2)
+            let refPage = pipeline.pageSizes[min(targetPage, pipeline.pageSizes.count - 1)]
+            resolvedScale = min(max(availableWidth / max(1, refPage.width), 0.25), 5.0)
+        } else {
+            resolvedScale = 1.0
+        }
+        self.zoomScale = resolvedScale
+        recomputeLayout()
+
+        if targetPage > 0, targetPage < pageFrames.count, let clipView = enclosingScrollView?.contentView {
+            let frame = pageFrames[targetPage]
+            let targetY = max(0, frame.origin.y - 16)
+            let clampedY = min(targetY, max(0, bounds.height - clipView.bounds.height))
+            clipView.scroll(to: CGPoint(x: clipView.bounds.origin.x, y: clampedY))
+            enclosingScrollView?.reflectScrolledClipView(clipView)
+            lastViewportMinY = clampedY
+        }
+        scrollVelocityClassifier.reset(offsetY: lastViewportMinY, timestamp: ProcessInfo.processInfo.systemUptime)
+
+        onZoomScaleChanged?(zoomScale)
+        scheduleVisibleRenders()
+        prefetchTextLineRectsIfNeeded(for: targetPage)
+        onCurrentPageChanged?(targetPage)
         onSelectionChanged?(nil)
         onImageRegionSelected?(nil)
         refreshHoverCursor(forceCursorSet: true)
@@ -173,6 +272,8 @@ public final class MuPDFDocumentView: NSView {
 
     public func clearSelections() {
         stopExternalRegionTracking(commit: false)
+        selectionTask?.cancel()
+        selectionTask = nil
         var changed = false
         if currentSelection != nil {
             currentSelection = nil
@@ -232,10 +333,36 @@ public final class MuPDFDocumentView: NSView {
             enclosingScrollView?.reflectScrolledClipView(clipView)
         }
 
-        tileBitmaps.removeAll()
+        tileBitmapsByPage.removeAll()
+        // Cancel any in-flight full-page tasks rendering at the superseded zoom scale so pages never stick blurry.
+        let newRenderScale = zoomScale * backingScale
+        let newScaleBucket = max(1, Int((newRenderScale * 100.0).rounded()))
+        for (pageIdx, entry) in inFlightPageTasks where entry.scaleBucket != newScaleBucket {
+            entry.task.cancel()
+            inFlightPageTasks.removeValue(forKey: pageIdx)
+        }
+        for (_, task) in inFlightTileTasks {
+            task.cancel()
+        }
+        inFlightTileTasks.removeAll()
+
         onZoomScaleChanged?(zoomScale)
-        scheduleVisibleRenders()
         needsDisplay = true
+
+        let now = ProcessInfo.processInfo.systemUptime
+        let isRapidZoom = (now - lastZoomTimestamp) < 0.055
+        lastZoomTimestamp = now
+        zoomRenderDebounceTask?.cancel()
+        if isRapidZoom {
+            // Coalesce rapid trackpad pinch / Ctrl+scroll ticks while smoothly scaling cached bitmaps.
+            zoomRenderDebounceTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(45))
+                guard !Task.isCancelled, let self else { return }
+                self.scheduleVisibleRenders()
+            }
+        } else {
+            scheduleVisibleRenders()
+        }
     }
 
     public func applyZoomFactor(_ factor: CGFloat, windowLocation: CGPoint) {
@@ -256,11 +383,17 @@ public final class MuPDFDocumentView: NSView {
         prefetchTextLineRectsIfNeeded(for: pageIndex)
         let frame = pageFrames[pageIndex]
         let targetY = max(0, frame.origin.y + yOffsetPoints * zoomScale - 16)
+        ballisticSettleTask?.cancel()
+        ballisticSettleTask = nil
+        var resolvedY = targetY
         if let clipView = enclosingScrollView?.contentView {
             let clampedY = min(targetY, max(0, bounds.height - clipView.bounds.height))
+            resolvedY = clampedY
             clipView.scroll(to: CGPoint(x: clipView.bounds.origin.x, y: clampedY))
             enclosingScrollView?.reflectScrolledClipView(clipView)
         }
+        lastViewportMinY = resolvedY
+        scrollVelocityClassifier.reset(offsetY: resolvedY, timestamp: ProcessInfo.processInfo.systemUptime)
         updateCurrentPageFromViewport()
         scheduleVisibleRenders()
         refreshHoverCursor()
@@ -271,27 +404,101 @@ public final class MuPDFDocumentView: NSView {
     }
 
     public func handleViewportChanged() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let currentMinY = visibleRect.minY
+        let deltaY = currentMinY - lastViewportMinY
+        if abs(deltaY) > 1.0 {
+            scrollDirection = deltaY >= 0 ? 1 : -1
+            lastViewportMinY = currentMinY
+        }
+        let velocityMode = scrollVelocityClassifier.recordScroll(offsetY: currentMinY, timestamp: now)
         recomputeHorizontalCenteringIfNeeded()
         updateCurrentPageFromViewport()
-        scheduleVisibleRenders()
-        if !isDraggingImageRegion {
-            refreshHoverCursor()
+
+        if velocityMode == .ballisticScrub {
+            scheduleVisibleRenders(ballisticPreviewOnly: true)
+            ballisticSettleTask?.cancel()
+            let debounceMs = scrollVelocityClassifier.settleDebounceMilliseconds
+            ballisticSettleTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(debounceMs))
+                guard !Task.isCancelled, let self else { return }
+                self.scrollVelocityClassifier.markSettled()
+                self.ballisticSettleTask = nil
+                self.scheduleVisibleRenders(ballisticPreviewOnly: false)
+                if !self.isDraggingImageRegion {
+                    self.refreshHoverCursor()
+                }
+            }
+        } else {
+            ballisticSettleTask?.cancel()
+            ballisticSettleTask = nil
+            scheduleVisibleRenders(ballisticPreviewOnly: false)
+            if !isDraggingImageRegion {
+                if now - lastScrollHoverCheckTime >= 0.08 {
+                    lastScrollHoverCheckTime = now
+                    refreshHoverCursor()
+                }
+            }
         }
+    }
+
+    private func handleDarkReadingModeChanged() {
+        cancelRenderTasksOnly()
+        let inverted = isDarkReadingMode
+
+        // Zero-flash polarity transition: immediately NEON-invert visible cached CGImages (< 2ms total)
+        // as exact polarity-matched fallbacks before background Retina tiles re-render/cache.
+        var instantFallbacks: [Int: (inverted: Bool, image: CGImage)] = [:]
+        if let visRange = visiblePageRange(), !pageFrames.isEmpty {
+            let convertLo = max(0, visRange.lowerBound - 1)
+            let convertHi = min(pageFrames.count - 1, visRange.upperBound + 1)
+            for pageIdx in convertLo...convertHi {
+                let candidate: (inverted: Bool, image: CGImage)?
+                if let exact = exactPageBitmaps[pageIdx] {
+                    candidate = (exact.inverted, exact.image)
+                } else if let last = lastVisibleBitmaps[pageIdx] {
+                    candidate = last
+                } else {
+                    candidate = nil
+                }
+                guard let candidate else { continue }
+                if candidate.inverted == inverted {
+                    instantFallbacks[pageIdx] = candidate
+                } else if let converted = PDFImageInverter.invertedLuminanceCopy(of: candidate.image) {
+                    instantFallbacks[pageIdx] = (inverted, converted)
+                }
+            }
+        }
+
+        exactPageBitmaps.removeAll()
+        tileBitmapsByPage.removeAll()
+        lastVisibleBitmaps = instantFallbacks
+        needsDisplay = true
+        scheduleVisibleRenders(ballisticPreviewOnly: false)
+    }
+
+    private func cancelRenderTasksOnly() {
+        zoomRenderDebounceTask?.cancel()
+        zoomRenderDebounceTask = nil
+        ballisticSettleTask?.cancel()
+        ballisticSettleTask = nil
+        for entry in inFlightPageTasks.values { entry.task.cancel() }
+        inFlightPageTasks.removeAll()
+        for task in inFlightTileTasks.values { task.cancel() }
+        inFlightTileTasks.removeAll()
     }
 
     public func invalidateAllRenders() {
         cancelAllTasks()
         exactPageBitmaps.removeAll()
-        tileBitmaps.removeAll()
+        lastVisibleBitmaps.removeAll()
+        tileBitmapsByPage.removeAll()
         scheduleVisibleRenders()
         needsDisplay = true
     }
 
     public func cancelAllTasks() {
-        for task in inFlightPageTasks.values { task.cancel() }
-        inFlightPageTasks.removeAll()
-        for task in inFlightTileTasks.values { task.cancel() }
-        inFlightTileTasks.removeAll()
+        cancelRenderTasksOnly()
         for task in inFlightTextLineTasks.values { task.cancel() }
         inFlightTextLineTasks.removeAll()
         selectionTask?.cancel()
@@ -304,15 +511,13 @@ public final class MuPDFDocumentView: NSView {
     private func recomputeLayout() {
         guard let pipeline else {
             pageFrames = []
+            maxUnscaledPageWidth = 0
             setFrameSize(enclosingScrollView?.contentView.bounds.size ?? NSSize(width: 600, height: 800))
             return
         }
 
         let viewportWidth = enclosingScrollView?.contentView.bounds.width ?? 640
-        var maxPageWidth: CGFloat = 0
-        for size in pipeline.pageSizes {
-            maxPageWidth = max(maxPageWidth, size.width * zoomScale)
-        }
+        let maxPageWidth = maxUnscaledPageWidth * zoomScale
         let docWidth = max(viewportWidth, maxPageWidth + horizontalPadding * 2)
 
         var frames: [CGRect] = []
@@ -335,11 +540,7 @@ public final class MuPDFDocumentView: NSView {
     private func recomputeHorizontalCenteringIfNeeded() {
         guard let pipeline, !pipeline.pageSizes.isEmpty else { return }
         let viewportWidth = enclosingScrollView?.contentView.bounds.width ?? bounds.width
-        var maxPageWidth: CGFloat = 0
-        for size in pipeline.pageSizes {
-            maxPageWidth = max(maxPageWidth, size.width * zoomScale)
-        }
-        let expectedWidth = max(viewportWidth, maxPageWidth + horizontalPadding * 2)
+        let expectedWidth = max(viewportWidth, maxUnscaledPageWidth * zoomScale + horizontalPadding * 2)
         if abs(expectedWidth - bounds.width) > 1 {
             recomputeLayout()
         }
@@ -351,41 +552,45 @@ public final class MuPDFDocumentView: NSView {
         window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
     }
 
-    private func visiblePageIndices(includingPrefetch: Bool) -> [Int] {
-        guard !pageFrames.isEmpty else { return [] }
+    private func visiblePageRange() -> ClosedRange<Int>? {
+        guard !pageFrames.isEmpty else { return nil }
         let visRect = visibleRect
-        guard !visRect.isEmpty else { return [0] }
-
-        var first: Int?
-        var last: Int?
-        for (idx, frame) in pageFrames.enumerated() {
-            if frame.intersects(visRect) {
-                if first == nil { first = idx }
-                last = idx
-            } else if first != nil {
-                break
-            }
-        }
-        guard let lo = first, let hi = last else { return [] }
-        if !includingPrefetch {
-            return Array(lo...hi)
-        }
-        let prefLo = max(0, lo - 1)
-        let prefHi = min(pageFrames.count - 1, hi + 2)
-        return Array(prefLo...prefHi)
+        guard !visRect.isEmpty else { return 0...0 }
+        return PDFPageLayoutIndex.visiblePageRange(in: pageFrames, for: visRect)
     }
 
     private func updateCurrentPageFromViewport() {
         guard !pageFrames.isEmpty else { return }
         let visRect = visibleRect
-        let midY = visRect.midY
-        for (idx, frame) in pageFrames.enumerated() {
-            if midY >= frame.minY - pageSpacing * 0.5 && midY <= frame.maxY + pageSpacing * 0.5 {
-                if idx != currentPageIndex {
-                    currentPageIndex = idx
-                    onCurrentPageChanged?(idx)
-                }
-                return
+        if let idx = PDFPageLayoutIndex.currentPageIndex(
+            in: pageFrames,
+            midY: visRect.midY,
+            pageSpacing: pageSpacing
+        ) {
+            if idx != currentPageIndex {
+                currentPageIndex = idx
+                onCurrentPageChanged?(idx)
+            }
+        }
+    }
+
+    private func pruneOffscreenBitmaps(around visibleRange: ClosedRange<Int>) {
+        let keepLo = max(0, visibleRange.lowerBound - maxCachedBitmapPageRadius)
+        let keepHi = min(max(0, pageFrames.count - 1), visibleRange.upperBound + maxCachedBitmapPageRadius)
+
+        if exactPageBitmaps.count > (maxCachedBitmapPageRadius * 2 + 4) {
+            for pageIdx in Array(exactPageBitmaps.keys) where pageIdx < keepLo || pageIdx > keepHi {
+                exactPageBitmaps.removeValue(forKey: pageIdx)
+            }
+        }
+        if lastVisibleBitmaps.count > (maxCachedBitmapPageRadius * 2 + 4) {
+            for pageIdx in Array(lastVisibleBitmaps.keys) where pageIdx < keepLo || pageIdx > keepHi {
+                lastVisibleBitmaps.removeValue(forKey: pageIdx)
+            }
+        }
+        if !tileBitmapsByPage.isEmpty {
+            for pageIdx in Array(tileBitmapsByPage.keys) where pageIdx < keepLo || pageIdx > keepHi {
+                tileBitmapsByPage.removeValue(forKey: pageIdx)
             }
         }
     }
@@ -396,28 +601,138 @@ public final class MuPDFDocumentView: NSView {
         return size.width * renderScale > 2400 || size.height * renderScale > 2400
     }
 
-    private func scheduleVisibleRenders() {
-        guard let pipeline else { return }
-        let renderScale = zoomScale * backingScale
-        let scaleBucket = max(1, Int((renderScale * 100.0).rounded()))
+    private func scheduleVisibleRenders(ballisticPreviewOnly: Bool = false) {
+        guard let pipeline, let visRange = visiblePageRange() else { return }
         let inverted = isDarkReadingMode
 
-        let wantedPages = Set(visiblePageIndices(includingPrefetch: true))
-        for pageIdx in wantedPages.sorted() {
+        pruneOffscreenBitmaps(around: visRange)
+
+        // During high-velocity ballistic scrubbing across 500–600p books, immediately render fast 0.5x
+        // previews (~2–3ms) for visible pages and defer 2x Retina / tile rasterization until settle debounce.
+        if ballisticPreviewOnly {
+            let previewScale = min(max(0.35, zoomScale * scrollVelocityClassifier.previewScaleFactor), 1.0)
+            let previewBucket = max(1, Int((previewScale * 100.0).rounded()))
+            let visibleSet = Set(visRange)
+
+            for (_, task) in inFlightTileTasks {
+                task.cancel()
+            }
+            inFlightTileTasks.removeAll()
+
+            for (pageIdx, entry) in inFlightPageTasks {
+                if !visibleSet.contains(pageIdx)
+                    || entry.scaleBucket != previewBucket
+                    || entry.inverted != inverted
+                {
+                    entry.task.cancel()
+                    inFlightPageTasks.removeValue(forKey: pageIdx)
+                }
+            }
+
+            for pageIdx in visRange {
+                if let exact = exactPageBitmaps[pageIdx], exact.inverted == inverted {
+                    continue
+                }
+                if let fallback = lastVisibleBitmaps[pageIdx], fallback.inverted == inverted {
+                    continue
+                }
+                if let existing = inFlightPageTasks[pageIdx],
+                    existing.scaleBucket == previewBucket,
+                    existing.inverted == inverted
+                {
+                    continue
+                }
+
+                let task = Task { [weak self] in
+                    do {
+                        let bitmap = try await pipeline.renderPage(
+                            pageIndex: pageIdx,
+                            scale: previewScale,
+                            inverted: inverted,
+                            priority: .visible,
+                            cacheResult: true
+                        )
+                        guard !Task.isCancelled, let self else { return }
+                        if self.exactPageBitmaps[pageIdx]?.inverted != inverted {
+                            self.lastVisibleBitmaps[pageIdx] = (inverted, bitmap.image)
+                        }
+                        if self.inFlightPageTasks[pageIdx]?.scaleBucket == previewBucket,
+                            self.inFlightPageTasks[pageIdx]?.inverted == inverted
+                        {
+                            self.inFlightPageTasks.removeValue(forKey: pageIdx)
+                        }
+                        if pageIdx < self.pageFrames.count {
+                            self.setNeedsDisplay(self.pageFrames[pageIdx])
+                        }
+                    } catch {
+                        if let self,
+                            self.inFlightPageTasks[pageIdx]?.scaleBucket == previewBucket,
+                            self.inFlightPageTasks[pageIdx]?.inverted == inverted
+                        {
+                            self.inFlightPageTasks.removeValue(forKey: pageIdx)
+                        }
+                    }
+                }
+                inFlightPageTasks[pageIdx] = (previewBucket, inverted, task)
+            }
+            return
+        }
+
+        let renderScale = zoomScale * backingScale
+        let scaleBucket = max(1, Int((renderScale * 100.0).rounded()))
+
+        let prefetchRange = PDFPageLayoutIndex.directionalPrefetchRange(
+            visible: visRange,
+            pageCount: pageFrames.count,
+            scrollDirection: scrollDirection
+        )
+        let visibleSet = Set(visRange)
+        let wantedPages = Set(prefetchRange)
+
+        // Schedule visible pages FIRST, then directional prefetch pages outward from viewport.
+        let orderedPages: [Int] = {
+            var ordered = Array(visRange)
+            if scrollDirection >= 0 {
+                if visRange.upperBound + 1 <= prefetchRange.upperBound {
+                    ordered.append(contentsOf: (visRange.upperBound + 1)...prefetchRange.upperBound)
+                }
+                if prefetchRange.lowerBound <= visRange.lowerBound - 1 {
+                    ordered.append(contentsOf: (prefetchRange.lowerBound...(visRange.lowerBound - 1)).reversed())
+                }
+            } else {
+                if prefetchRange.lowerBound <= visRange.lowerBound - 1 {
+                    ordered.append(contentsOf: (prefetchRange.lowerBound...(visRange.lowerBound - 1)).reversed())
+                }
+                if visRange.upperBound + 1 <= prefetchRange.upperBound {
+                    ordered.append(contentsOf: (visRange.upperBound + 1)...prefetchRange.upperBound)
+                }
+            }
+            return ordered
+        }()
+
+        for pageIdx in orderedPages {
             prefetchTextLineRectsIfNeeded(for: pageIdx)
         }
 
-        // Cancel off-screen full-page tasks immediately.
-        for (pageIdx, task) in inFlightPageTasks where !wantedPages.contains(pageIdx) {
-            task.cancel()
-            inFlightPageTasks.removeValue(forKey: pageIdx)
+        // Cancel off-screen or stale-scale/polarity full-page tasks immediately.
+        for (pageIdx, entry) in inFlightPageTasks {
+            if !wantedPages.contains(pageIdx)
+                || entry.scaleBucket != scaleBucket
+                || entry.inverted != inverted
+            {
+                entry.task.cancel()
+                inFlightPageTasks.removeValue(forKey: pageIdx)
+            }
         }
 
         // Track active tile keys for high-zoom pages.
         var wantedTiles = Set<PDFTileKey>()
         let visRect = visibleRect
 
-        for pageIdx in wantedPages.sorted() {
+        for pageIdx in orderedPages {
+            let isVisible = visibleSet.contains(pageIdx)
+            let priority: PDFRenderPriority = isVisible ? .visible : .prefetch
+
             if shouldUseTiling(for: pageIdx, renderScale: renderScale) {
                 let pageFrame = pageFrames[pageIdx]
                 let overlap = pageFrame.intersection(visRect)
@@ -453,7 +768,7 @@ public final class MuPDFDocumentView: NSView {
                             inverted: inverted
                         )
                         wantedTiles.insert(key)
-                        if tileBitmaps[key] == nil, inFlightTileTasks[key] == nil {
+                        if tileBitmapsByPage[pageIdx]?[key] == nil, inFlightTileTasks[key] == nil {
                             inFlightTileTasks[key] = Task { [weak self] in
                                 do {
                                     let bitmap = try await pipeline.renderTile(
@@ -463,12 +778,15 @@ public final class MuPDFDocumentView: NSView {
                                         tileY: ty,
                                         tileWidth: tw,
                                         tileHeight: th,
-                                        inverted: inverted
+                                        inverted: inverted,
+                                        priority: priority
                                     )
                                     guard !Task.isCancelled, let self else { return }
-                                    self.tileBitmaps[key] = bitmap.image
+                                    self.tileBitmapsByPage[pageIdx, default: [:]][key] = bitmap.image
                                     self.inFlightTileTasks.removeValue(forKey: key)
-                                    self.setNeedsDisplay(self.pageFrames[pageIdx])
+                                    if pageIdx < self.pageFrames.count {
+                                        self.setNeedsDisplay(self.pageFrames[pageIdx])
+                                    }
                                 } catch {
                                     self?.inFlightTileTasks.removeValue(forKey: key)
                                 }
@@ -483,26 +801,42 @@ public final class MuPDFDocumentView: NSView {
                 {
                     continue
                 }
-                if inFlightPageTasks[pageIdx] != nil { continue }
+                if let existing = inFlightPageTasks[pageIdx],
+                    existing.scaleBucket == scaleBucket,
+                    existing.inverted == inverted
+                {
+                    continue
+                }
 
-                inFlightPageTasks[pageIdx] = Task { [weak self] in
+                let task = Task { [weak self] in
                     do {
                         let bitmap = try await pipeline.renderPage(
                             pageIndex: pageIdx,
                             scale: renderScale,
-                            inverted: inverted
+                            inverted: inverted,
+                            priority: priority
                         )
                         guard !Task.isCancelled, let self else { return }
                         self.exactPageBitmaps[pageIdx] = (scaleBucket, inverted, bitmap.image)
-                        self.lastVisibleBitmaps[pageIdx] = bitmap.image
-                        self.inFlightPageTasks.removeValue(forKey: pageIdx)
+                        self.lastVisibleBitmaps[pageIdx] = (inverted, bitmap.image)
+                        if self.inFlightPageTasks[pageIdx]?.scaleBucket == scaleBucket,
+                            self.inFlightPageTasks[pageIdx]?.inverted == inverted
+                        {
+                            self.inFlightPageTasks.removeValue(forKey: pageIdx)
+                        }
                         if pageIdx < self.pageFrames.count {
                             self.setNeedsDisplay(self.pageFrames[pageIdx])
                         }
                     } catch {
-                        self?.inFlightPageTasks.removeValue(forKey: keyOrZero(pageIdx))
+                        if let self,
+                            self.inFlightPageTasks[pageIdx]?.scaleBucket == scaleBucket,
+                            self.inFlightPageTasks[pageIdx]?.inverted == inverted
+                        {
+                            self.inFlightPageTasks.removeValue(forKey: pageIdx)
+                        }
                     }
                 }
+                inFlightPageTasks[pageIdx] = (scaleBucket, inverted, task)
             }
         }
 
@@ -517,44 +851,33 @@ public final class MuPDFDocumentView: NSView {
     override public func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
 
-        let canvasBg: NSColor =
-            isDarkReadingMode
-            ? NSColor(calibratedRed: 0.08, green: 0.085, blue: 0.10, alpha: 1.0)
-            : NSColor(calibratedRed: 0.935, green: 0.94, blue: 0.955, alpha: 1.0)
-        ctx.setFillColor(canvasBg.cgColor)
+        ctx.setFillColor(isDarkReadingMode ? Self.darkCanvasCGColor : Self.lightCanvasCGColor)
         ctx.fill(dirtyRect)
 
-        guard !pageFrames.isEmpty else { return }
+        guard let drawRange = PDFPageLayoutIndex.visiblePageRange(in: pageFrames, for: dirtyRect) else { return }
         let renderScale = zoomScale * backingScale
         let scaleBucket = max(1, Int((renderScale * 100.0).rounded()))
+        let paperColor = isDarkReadingMode ? Self.darkPaperCGColor : Self.lightPaperCGColor
+        let borderColor = isDarkReadingMode ? Self.darkBorderCGColor : Self.lightBorderCGColor
+        let dropEdgeColor = isDarkReadingMode ? Self.darkDropEdgeCGColor : Self.lightDropEdgeCGColor
 
-        for (pageIdx, frame) in pageFrames.enumerated() {
+        for pageIdx in drawRange {
+            let frame = pageFrames[pageIdx]
             guard frame.intersects(dirtyRect) else { continue }
 
-            // Soft diffused macOS page elevation shadow and paper backdrop.
-            ctx.saveGState()
-            ctx.setShadow(
-                offset: CGSize(width: 0, height: -4),
-                blur: 16,
-                color: NSColor.black.withAlphaComponent(isDarkReadingMode ? 0.50 : 0.11).cgColor
-            )
-            let paperColor: NSColor =
-                isDarkReadingMode
-                ? NSColor(calibratedRed: 0.12, green: 0.125, blue: 0.145, alpha: 1.0)
-                : .white
-            ctx.setFillColor(paperColor.cgColor)
+            // Zero-blur crisp elevation drop rim (replaces expensive 16px software CoreGraphics Gaussian blur).
+            ctx.setFillColor(dropEdgeColor)
+            ctx.fill(CGRect(x: frame.minX + 1, y: frame.maxY, width: frame.width, height: 2.5))
+            ctx.fill(CGRect(x: frame.maxX, y: frame.minY + 1.5, width: 1.5, height: frame.height))
+
+            // Paper backdrop.
+            ctx.setFillColor(paperColor)
             ctx.fill(frame)
-            ctx.restoreGState()
 
             // Crisp hairline paper edge.
-            ctx.saveGState()
-            ctx.setStrokeColor(
-                (isDarkReadingMode ? NSColor.white.withAlphaComponent(0.08) : NSColor.black.withAlphaComponent(0.06))
-                    .cgColor
-            )
+            ctx.setStrokeColor(borderColor)
             ctx.setLineWidth(0.5)
             ctx.stroke(frame)
-            ctx.restoreGState()
 
             // Optimistic fallback image first so zooming/tiling never flashes white.
             if let exact = exactPageBitmaps[pageIdx],
@@ -562,13 +885,17 @@ public final class MuPDFDocumentView: NSView {
                 exact.inverted == isDarkReadingMode
             {
                 drawCGImageFlipped(exact.image, in: frame, context: ctx, exactScale: true)
-            } else if let fallback = exactPageBitmaps[pageIdx]?.image ?? lastVisibleBitmaps[pageIdx] {
-                drawCGImageFlipped(fallback, in: frame, context: ctx, exactScale: false)
+            } else if let exact = exactPageBitmaps[pageIdx], exact.inverted == isDarkReadingMode {
+                drawCGImageFlipped(exact.image, in: frame, context: ctx, exactScale: false)
+            } else if let fallback = lastVisibleBitmaps[pageIdx], fallback.inverted == isDarkReadingMode {
+                drawCGImageFlipped(fallback.image, in: frame, context: ctx, exactScale: false)
             }
 
-            if shouldUseTiling(for: pageIdx, renderScale: renderScale) {
-                for (key, tileImage) in tileBitmaps
-                where key.pageIndex == pageIdx && key.scaleBucket == scaleBucket && key.inverted == isDarkReadingMode {
+            if shouldUseTiling(for: pageIdx, renderScale: renderScale),
+                let pageTiles = tileBitmapsByPage[pageIdx]
+            {
+                for (key, tileImage) in pageTiles
+                where key.scaleBucket == scaleBucket && key.inverted == isDarkReadingMode {
                     let tileRect = CGRect(
                         x: frame.minX + CGFloat(key.tileX) / backingScale,
                         y: frame.minY + CGFloat(key.tileY) / backingScale,
@@ -581,36 +908,37 @@ public final class MuPDFDocumentView: NSView {
                 }
             }
 
-            // Search hit highlights.
-            for (hitIdx, hit) in searchHits.enumerated() where hit.pageIndex == pageIdx {
-                let r = hit.rect.cgRect
-                let viewRect = CGRect(
-                    x: frame.minX + r.origin.x * zoomScale,
-                    y: frame.minY + r.origin.y * zoomScale,
-                    width: r.width * zoomScale,
-                    height: r.height * zoomScale
-                )
-                let isActive = (hitIdx == activeSearchHitIndex)
-                let color =
-                    isActive
-                    ? NSColor.systemOrange.withAlphaComponent(0.50)
-                    : NSColor.systemYellow.withAlphaComponent(0.38)
-                ctx.setFillColor(color.cgColor)
-                ctx.fill(viewRect)
-            }
-
-            // Active drag text selection highlights.
-            if let selection = currentSelection, selection.pageIndex == pageIdx {
-                ctx.setFillColor(NSColor.selectedTextBackgroundColor.withAlphaComponent(0.38).cgColor)
-                for rect in selection.rects {
-                    let r = rect.cgRect
+            // O(1) per-page search hit highlights.
+            if let pageHits = searchHitsByPage[pageIdx] {
+                for (hitIdx, hit) in pageHits {
+                    let r = hit.rect.cgRect
                     let viewRect = CGRect(
                         x: frame.minX + r.origin.x * zoomScale,
                         y: frame.minY + r.origin.y * zoomScale,
                         width: r.width * zoomScale,
                         height: r.height * zoomScale
                     )
+                    let isActive = (hitIdx == activeSearchHitIndex)
+                    ctx.setFillColor(isActive ? Self.activeHitCGColor : Self.passiveHitCGColor)
                     ctx.fill(viewRect)
+                }
+            }
+
+            // Active single-page or cross-page drag text selection highlights.
+            if let selection = currentSelection {
+                let pageSelectionRects = selection.rects(forPage: pageIdx)
+                if !pageSelectionRects.isEmpty {
+                    ctx.setFillColor(NSColor.selectedTextBackgroundColor.withAlphaComponent(0.38).cgColor)
+                    for rect in pageSelectionRects {
+                        let r = rect.cgRect
+                        let viewRect = CGRect(
+                            x: frame.minX + r.origin.x * zoomScale,
+                            y: frame.minY + r.origin.y * zoomScale,
+                            width: r.width * zoomScale,
+                            height: r.height * zoomScale
+                        )
+                        ctx.fill(viewRect)
+                    }
                 }
             }
         }
@@ -755,12 +1083,7 @@ public final class MuPDFDocumentView: NSView {
     }
 
     private func isPointInActivePageArea(_ viewPoint: CGPoint, margin: CGFloat = 24) -> Bool {
-        for frame in pageFrames {
-            if frame.insetBy(dx: -margin, dy: -margin).contains(viewPoint) {
-                return true
-            }
-        }
-        return false
+        PDFPageLayoutIndex.pageIndex(containing: viewPoint, in: pageFrames, margin: margin) != nil
     }
 
     private func updateHoverCursor(forWindowPoint windowPoint: CGPoint, forceCursorSet: Bool = false) {
@@ -843,14 +1166,15 @@ public final class MuPDFDocumentView: NSView {
     }
 
     private func pageHit(at viewPoint: CGPoint) -> (pageIndex: Int, pagePoint: CGPoint)? {
-        for (idx, frame) in pageFrames.enumerated() where frame.contains(viewPoint) {
-            let local = CGPoint(
-                x: (viewPoint.x - frame.minX) / zoomScale,
-                y: (viewPoint.y - frame.minY) / zoomScale
-            )
-            return (idx, local)
+        guard let idx = PDFPageLayoutIndex.pageIndex(containing: viewPoint, in: pageFrames, margin: 0) else {
+            return nil
         }
-        return nil
+        let frame = pageFrames[idx]
+        let local = CGPoint(
+            x: (viewPoint.x - frame.minX) / zoomScale,
+            y: (viewPoint.y - frame.minY) / zoomScale
+        )
+        return (idx, local)
     }
 
     /// Margin-tolerant page lookup for rectangular image selection so starting a drag slightly outside
@@ -859,33 +1183,9 @@ public final class MuPDFDocumentView: NSView {
         if let exact = pageHit(at: viewPoint) {
             return exact
         }
-        guard !pageFrames.isEmpty else { return nil }
-        var bestIdx = 0
-        var bestDist = CGFloat.greatestFiniteMagnitude
-        for (idx, frame) in pageFrames.enumerated() {
-            let dy: CGFloat
-            if viewPoint.y < frame.minY {
-                dy = frame.minY - viewPoint.y
-            } else if viewPoint.y > frame.maxY {
-                dy = viewPoint.y - frame.maxY
-            } else {
-                dy = 0
-            }
-            let dx: CGFloat
-            if viewPoint.x < frame.minX {
-                dx = frame.minX - viewPoint.x
-            } else if viewPoint.x > frame.maxX {
-                dx = viewPoint.x - frame.maxX
-            } else {
-                dx = 0
-            }
-            let d = hypot(dx, dy)
-            if d < bestDist {
-                bestDist = d
-                bestIdx = idx
-            }
+        guard let bestIdx = PDFPageLayoutIndex.nearestPageIndex(to: viewPoint, in: pageFrames, maxDistance: 120) else {
+            return nil
         }
-        guard bestDist <= 120 else { return nil }
         let frame = pageFrames[bestIdx]
         let clampedX = min(max(viewPoint.x - frame.minX, 0), frame.width) / zoomScale
         let clampedY = min(max(viewPoint.y - frame.minY, 0), frame.height) / zoomScale
@@ -893,8 +1193,9 @@ public final class MuPDFDocumentView: NSView {
     }
 
     override public func mouseDown(with event: NSEvent) {
-        window?.makeFirstResponder(self)
         pendingSmartDrag = nil
+        didDragTextSelection = false
+        lastTextSelectionClickCount = 0
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let isOption = flags.contains(.option)
         let isControl = flags.contains(.control)
@@ -985,24 +1286,27 @@ public final class MuPDFDocumentView: NSView {
 
         dragSelectionPage = hit.pageIndex
         dragAnchorPagePoint = hit.pagePoint
-        if currentSelection != nil {
+        didDragTextSelection = false
+        lastTextSelectionClickCount = event.clickCount
+        selectionTask?.cancel()
+        selectionTask = nil
+        if let previous = currentSelection {
             currentSelection = nil
             onSelectionChanged?(nil)
-            needsDisplay = true
+            setNeedsDisplayForSelection(previous)
         }
 
         guard let pipeline else { return }
         let frame = pageFrames[hit.pageIndex]
 
-        if event.clickCount == 3,
-            let lineRects = cachedTextLineRects[hit.pageIndex],
-            let lineRect = PDFTextHitTester.containingTextRect(for: hit.pagePoint, in: lineRects)
-        {
-            let a = CGPoint(x: max(0, lineRect.minX - 2), y: lineRect.midY)
-            let b = CGPoint(x: lineRect.maxX + 2, y: lineRect.midY)
+        if event.clickCount == 3 {
             selectionTask?.cancel()
             selectionTask = Task { [weak self] in
-                if let result = try? await pipeline.selectText(pageIndex: hit.pageIndex, from: a, to: b),
+                if let result = try? await pipeline.snapSelection(
+                    pageIndex: hit.pageIndex,
+                    at: hit.pagePoint,
+                    mode: .lines
+                ),
                     !Task.isCancelled, let self, !result.text.isEmpty
                 {
                     self.currentSelection = result
@@ -1014,11 +1318,13 @@ public final class MuPDFDocumentView: NSView {
         }
 
         if event.clickCount == 2 {
-            let a = CGPoint(x: max(0, hit.pagePoint.x - 10), y: hit.pagePoint.y)
-            let b = CGPoint(x: hit.pagePoint.x + 10, y: hit.pagePoint.y)
             selectionTask?.cancel()
             selectionTask = Task { [weak self] in
-                if let result = try? await pipeline.selectText(pageIndex: hit.pageIndex, from: a, to: b),
+                if let result = try? await pipeline.snapSelection(
+                    pageIndex: hit.pageIndex,
+                    at: hit.pagePoint,
+                    mode: .words
+                ),
                     !Task.isCancelled, let self, !result.text.isEmpty
                 {
                     self.currentSelection = result
@@ -1026,6 +1332,13 @@ public final class MuPDFDocumentView: NSView {
                     self.setNeedsDisplay(frame)
                 }
             }
+        }
+    }
+
+    private func setNeedsDisplayForSelection(_ selection: PDFSelectionResult?) {
+        guard let selection else { return }
+        for pageIdx in selection.selectedPageIndices where pageIdx >= 0 && pageIdx < pageFrames.count {
+            setNeedsDisplay(pageFrames[pageIdx])
         }
     }
 
@@ -1060,28 +1373,45 @@ public final class MuPDFDocumentView: NSView {
         }
 
         guard let pipeline,
-            let pageIdx = dragSelectionPage,
+            let anchorPage = dragSelectionPage,
             let anchor = dragAnchorPagePoint,
-            pageIdx < pageFrames.count
+            anchorPage < pageFrames.count
         else {
             return
         }
+        didDragTextSelection = true
         activeCursorKind = .iBeam
         NSCursor.iBeam.set()
+        _ = autoscroll(with: event)
+
         let point = convert(event.locationInWindow, from: nil)
-        let frame = pageFrames[pageIdx]
-        let clampedX = min(max(point.x - frame.minX, 0), frame.width) / zoomScale
-        let clampedY = min(max(point.y - frame.minY, 0), frame.height) / zoomScale
-        let currentPt = CGPoint(x: clampedX, y: clampedY)
+        let extentPage = PDFPageLayoutIndex.nearestPageIndex(forDocumentY: point.y, in: pageFrames)
+        guard extentPage >= 0 && extentPage < pageFrames.count else { return }
+        let extentFrame = pageFrames[extentPage]
+        let clampedX = min(max(point.x - extentFrame.minX, 0), extentFrame.width) / zoomScale
+        let clampedY = min(max(point.y - extentFrame.minY, 0), extentFrame.height) / zoomScale
+        let extentPoint = CGPoint(x: clampedX, y: clampedY)
+
+        let segments = PDFMultiPageSelectionMath.pageSegments(
+            anchorPage: anchorPage,
+            anchorPoint: anchor,
+            extentPage: extentPage,
+            extentPoint: extentPoint,
+            pageSizes: pipeline.pageSizes,
+            maxSpanPages: 12
+        )
+        guard !segments.isEmpty else { return }
 
         selectionTask?.cancel()
         selectionTask = Task { [weak self] in
             do {
-                let result = try await pipeline.selectText(pageIndex: pageIdx, from: anchor, to: currentPt)
+                let result = try await pipeline.selectText(segments: segments)
                 guard !Task.isCancelled, let self else { return }
-                self.currentSelection = result.text.isEmpty ? nil : result
+                let previousSelection = self.currentSelection
+                self.currentSelection = result
                 self.onSelectionChanged?(self.currentSelection)
-                self.setNeedsDisplay(frame)
+                self.setNeedsDisplayForSelection(previousSelection)
+                self.setNeedsDisplayForSelection(result)
             } catch {
                 // Ignore transient cancelled selection queries.
             }
@@ -1089,26 +1419,34 @@ public final class MuPDFDocumentView: NSView {
     }
 
     override public func mouseUp(with event: NSEvent) {
+        let outcome: PDFPointerInteractionOutcome
         if pendingSmartDrag != nil {
             pendingSmartDrag = nil
             clearSelections()
+            outcome = .canvasClick
+        } else if didDragTextSelection || lastTextSelectionClickCount >= 2 || currentSelection != nil {
+            outcome = .textSelection
+        } else {
+            outcome = .canvasClick
         }
         dragSelectionPage = nil
         dragAnchorPagePoint = nil
+        didDragTextSelection = false
+        lastTextSelectionClickCount = 0
         super.mouseUp(with: event)
         updateHoverCursor(forWindowPoint: event.locationInWindow, forceCursorSet: true)
+        onDidFinishPointerInteraction?(outcome)
     }
 
     /// Handles right-button drags intercepted by third-party mouse utilities (e.g. BetterMouse right-button pan)
     /// that replace `rightMouseDragged` with synthetic `scrollWheel` events while the physical right button is held.
     public func beginExternalImageRegionDrag(currentWindowPoint: CGPoint, onEnded: @escaping @MainActor () -> Void) {
-        guard let window, let pipeline else { return }
+        guard let pipeline else { return }
         if externalRegionTimer != nil {
             updateExternalImageRegionDrag(windowPoint: currentWindowPoint)
             return
         }
 
-        window.makeFirstResponder(self)
         let now = ProcessInfo.processInfo.systemUptime
         let anchorWinPt: CGPoint
         if let hoverPt = lastHoverWindowPoint, (now - lastHoverTimestamp) < 0.6 {
@@ -1130,10 +1468,12 @@ public final class MuPDFDocumentView: NSView {
             NSCursor.crosshair.push()
             externalPushedCrosshair = true
         }
-        if currentSelection != nil {
+        selectionTask?.cancel()
+        selectionTask = nil
+        if let previous = currentSelection {
             currentSelection = nil
             onSelectionChanged?(nil)
-            setNeedsDisplay(pageFrames[hit.pageIndex])
+            setNeedsDisplayForSelection(previous)
         }
 
         updateExternalImageRegionDrag(windowPoint: currentWindowPoint)
@@ -1209,10 +1549,14 @@ public final class MuPDFDocumentView: NSView {
         if commit, let region = currentImageRegion, region.pageRect.width >= 10, region.pageRect.height >= 10 {
             onImageRegionSelected?(region)
             syncRegionMarquee(animatedFlash: true)
+            onDidFinishPointerInteraction?(.imageRegionCaptured)
         } else {
             currentImageRegion = nil
             regionMarqueeView.hide()
             onImageRegionSelected?(nil)
+            if commit {
+                onDidFinishPointerInteraction?(.canvasClick)
+            }
         }
     }
 
@@ -1272,7 +1616,6 @@ public final class MuPDFDocumentView: NSView {
         alreadyDraggedEvent: NSEvent? = nil
     ) {
         guard let window, let pipeline else { return }
-        window.makeFirstResponder(self)
 
         let startViewPt = convert(initialEvent.locationInWindow, from: nil)
         guard let hit = nearestPageHit(at: startViewPt),
@@ -1284,6 +1627,7 @@ public final class MuPDFDocumentView: NSView {
             } else if allowContextMenuOnClick, let contextMenu = buildContextMenu() {
                 NSMenu.popUpContextMenu(contextMenu, with: initialEvent, for: self)
             }
+            onDidFinishPointerInteraction?(.canvasClick)
             return
         }
 
@@ -1353,10 +1697,12 @@ public final class MuPDFDocumentView: NSView {
                 pushedCrosshair = true
                 activeCursorKind = .crosshair
             }
-            if currentSelection != nil {
+            selectionTask?.cancel()
+            selectionTask = nil
+            if let previous = currentSelection {
                 currentSelection = nil
                 onSelectionChanged?(nil)
-                setNeedsDisplay(frame)
+                setNeedsDisplayForSelection(previous)
             }
             applyDragPoint(convert(initialDrag.locationInWindow, from: nil))
         }
@@ -1395,10 +1741,12 @@ public final class MuPDFDocumentView: NSView {
                         pushedCrosshair = true
                         self.activeCursorKind = .crosshair
                     }
-                    if self.currentSelection != nil {
+                    self.selectionTask?.cancel()
+                    self.selectionTask = nil
+                    if let previous = self.currentSelection {
                         self.currentSelection = nil
                         self.onSelectionChanged?(nil)
-                        self.setNeedsDisplay(frame)
+                        self.setNeedsDisplayForSelection(previous)
                     }
                 }
 
@@ -1417,6 +1765,7 @@ public final class MuPDFDocumentView: NSView {
                 isImageRegionMode = false
             }
             syncRegionMarquee(animatedFlash: false)
+            onDidFinishPointerInteraction?(.canvasClick)
             return
         }
 
@@ -1428,10 +1777,12 @@ public final class MuPDFDocumentView: NSView {
             if let region = currentImageRegion, region.pageRect.width >= 10, region.pageRect.height >= 10 {
                 onImageRegionSelected?(region)
                 syncRegionMarquee(animatedFlash: true)
+                onDidFinishPointerInteraction?(.imageRegionCaptured)
             } else {
                 currentImageRegion = nil
                 regionMarqueeView.hide()
                 onImageRegionSelected?(nil)
+                onDidFinishPointerInteraction?(.canvasClick)
             }
             return
         }
@@ -1442,6 +1793,7 @@ public final class MuPDFDocumentView: NSView {
         } else if allowContextMenuOnClick, let contextMenu = buildContextMenu() {
             NSMenu.popUpContextMenu(contextMenu, with: initialEvent, for: self)
         }
+        onDidFinishPointerInteraction?(.canvasClick)
     }
 
     private func buildContextMenu() -> NSMenu? {

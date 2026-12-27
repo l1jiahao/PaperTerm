@@ -71,6 +71,7 @@ fi
 
 INFO_TEMPLATE="${ROOT_DIR}/Resources/Info.plist.template"
 ENTITLEMENTS="${ROOT_DIR}/Resources/PaperTerm.release.entitlements"
+NODE_ENTITLEMENTS="${ROOT_DIR}/Resources/PaperTerm.node.entitlements"
 
 if [[ ! -f "${INFO_TEMPLATE}" ]]; then
   echo "Missing Info.plist template at ${INFO_TEMPLATE}" >&2
@@ -148,6 +149,22 @@ if [[ -d "${ROOT_DIR}/Resources/PiExtension" ]]; then
   cp -R "${ROOT_DIR}/Resources/PiExtension" "${RESOURCES_DIR}/"
 fi
 
+# Bundle LXGW WenKai Mono fonts into Contents/Resources/Fonts/.
+if [[ "${PAPER_TERM_SKIP_BUNDLED_FONTS:-0}" != "1" ]]; then
+  echo "==> Staging bundled LXGW WenKai Mono fonts..."
+  "${ROOT_DIR}/scripts/bundle-fonts.sh"
+  mkdir -p "${RESOURCES_DIR}/Fonts"
+  cp "${ROOT_DIR}/.vendor/fonts/"*.ttf "${RESOURCES_DIR}/Fonts/"
+fi
+
+# Bundle self-contained Node.js 22 + pi CLI runtime into Contents/Resources/Runtime/.
+if [[ "${PAPER_TERM_SKIP_BUNDLED_RUNTIME:-0}" != "1" ]]; then
+  echo "==> Staging self-contained Node.js + pi runtime..."
+  "${ROOT_DIR}/scripts/bundle-runtime.sh"
+  ditto "${ROOT_DIR}/.vendor/runtime" "${RESOURCES_DIR}/Runtime"
+  rm -f "${RESOURCES_DIR}/Runtime/.stamp"
+fi
+
 # Bundle icon and open-source license files into Contents/Resources/.
 for optional_res in \
   "${ROOT_DIR}/Resources/AppIcon.icns" \
@@ -174,12 +191,21 @@ if [[ -n "${SIGN_IDENTITY}" ]]; then
   IS_DEVELOPER_ID=1
 fi
 
+is_macho_file() {
+  file -b "$1" 2>/dev/null | grep -q "Mach-O"
+}
+
 sign_code_item() {
   local target="$1"
   local is_macho_or_runtime="$2"
+  local extra_entitlements="${3:-}"
   if [[ "${IS_DEVELOPER_ID}" -eq 1 ]]; then
     if [[ "${is_macho_or_runtime}" == "1" ]]; then
-      codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${target}"
+      if [[ -n "${extra_entitlements}" && -f "${extra_entitlements}" ]]; then
+        codesign --force --options runtime --timestamp --entitlements "${extra_entitlements}" --sign "${SIGN_IDENTITY}" "${target}"
+      else
+        codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${target}"
+      fi
     else
       codesign --force --timestamp --sign "${SIGN_IDENTITY}" "${target}"
     fi
@@ -190,17 +216,25 @@ sign_code_item() {
 
 echo "==> Signing ${APP_DIR} ($([[ "${IS_DEVELOPER_ID}" -eq 1 ]] && echo "Developer ID: ${SIGN_IDENTITY}" || echo "ad-hoc preview"))..."
 
-# Inside-out signing: nested frameworks/dylibs/bundles first, app bundle last (NO --deep).
+# Inside-out signing: nested frameworks/dylibs/Mach-O binaries/bundles first, app bundle last (NO --deep).
 if [[ -d "${CONTENTS_DIR}/Frameworks" ]]; then
   while IFS= read -r -d '' item; do
-    sign_code_item "${item}" "1"
+    if [[ -d "${item}" ]] || is_macho_file "${item}"; then
+      sign_code_item "${item}" "1"
+    fi
   done < <(find "${CONTENTS_DIR}/Frameworks" -depth \( -name "*.dylib" -o -name "*.so" -o -name "*.framework" \) -print0)
 fi
 
 if [[ -d "${RESOURCES_DIR}" ]]; then
-  while IFS= read -r -d '' dylib; do
-    sign_code_item "${dylib}" "1"
-  done < <(find "${RESOURCES_DIR}" -type f \( -name "*.dylib" -o -name "*.so" \) -print0)
+  while IFS= read -r -d '' bin; do
+    if is_macho_file "${bin}"; then
+      if [[ "${bin}" == */Runtime/bin/node ]]; then
+        sign_code_item "${bin}" "1" "${NODE_ENTITLEMENTS}"
+      else
+        sign_code_item "${bin}" "1"
+      fi
+    fi
+  done < <(find "${RESOURCES_DIR}" -type f \( -name "*.dylib" -o -name "*.so" -o -name "*.node" -o -path "*/Runtime/bin/node" \) -print0)
 
   while IFS= read -r -d '' nested_bundle; do
     if [[ -d "${nested_bundle}/Contents/MacOS" ]]; then
@@ -257,12 +291,33 @@ mkdir -p "${DMG_STAGE}"
 ditto "${APP_DIR}" "${DMG_STAGE}/PaperTerm.app"
 ln -s /Applications "${DMG_STAGE}/Applications"
 
+if [[ "${IS_DEVELOPER_ID}" -eq 0 ]]; then
+  cat > "${DMG_STAGE}/首次打开说明 (First Launch).txt" <<'EOF'
+PaperTerm 预览版首次打开说明 / First Launch Note
+================================================
+
+1. 将 PaperTerm.app 拖入右侧 Applications（应用程序）文件夹。
+   Drag PaperTerm.app into the Applications folder.
+
+2. 如果 macOS 弹出“无法打开 PaperTerm”或“文件已损坏，无法打开”提示：
+   这是因为当前预览版尚未进行 Apple Developer ID 公证。
+   打开「终端 (Terminal)」，复制并运行以下命令一次即可正常打开：
+
+   xattr -dr com.apple.quarantine /Applications/PaperTerm.app
+
+   If macOS Gatekeeper says "PaperTerm is damaged and can't be opened",
+   this preview build is ad-hoc signed (not yet Apple notarized).
+   Run this command once in Terminal after copying to /Applications:
+
+   xattr -dr com.apple.quarantine /Applications/PaperTerm.app
+EOF
+fi
+
 hdiutil create \
   -volname "PaperTerm ${VERSION}" \
   -srcfolder "${DMG_STAGE}" \
   -ov \
-  -format UDZO \
-  -imagekey zlib-level=9 \
+  -format ULFO \
   "${DMG_PATH}"
 
 if [[ "${IS_DEVELOPER_ID}" -eq 1 ]]; then
