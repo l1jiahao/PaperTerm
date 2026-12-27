@@ -80,6 +80,9 @@ sed \
   "${INFO_TEMPLATE}" > "${CONTENTS_DIR}/Info.plist"
 plutil -lint "${CONTENTS_DIR}/Info.plist" >/dev/null
 
+# Ensure every bundled resource is owner-writable so `xattr -dr com.apple.quarantine` never hits EACCES.
+chmod -R u+w "${APP_DIR}"
+
 # Remove any Finder/quarantine detritus before signing.
 xattr -cr "${APP_DIR}" 2>/dev/null || true
 

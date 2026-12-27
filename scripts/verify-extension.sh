@@ -75,7 +75,13 @@ elif [[ -f "$EXT_BUNDLED" ]]; then
       exit 1
     fi
   done
-  echo "  OK: PaperTerm.app bundled extension + MathJax bundle match source."
+  READONLY_ITEMS="$(find "$ROOT_DIR/PaperTerm.app" ! -perm -u+w 2>/dev/null | head -n 5 || true)"
+  if [[ -n "$READONLY_ITEMS" ]]; then
+    echo "FAIL: Found read-only (!u+w) files inside PaperTerm.app that break 'xattr -dr com.apple.quarantine':" >&2
+    echo "$READONLY_ITEMS" >&2
+    exit 1
+  fi
+  echo "  OK: PaperTerm.app bundled extension + MathJax bundle match source (and all bundled files are u+w)."
 else
   echo "  SKIP: PaperTerm.app not bundled yet."
 fi
