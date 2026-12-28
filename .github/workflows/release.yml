@@ -75,13 +75,13 @@ jobs:
           echo "Resolved release: tag=${TAG} version=${VERSION} build=${BUILD_NUM} arch=${ARCH} prerelease=${PRERELEASE}"
 
       - name: Cache static MuPDF build (.vendor/mupdf)
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .vendor/mupdf
           key: mupdf-${{ runner.arch }}-${{ hashFiles('scripts/build-mupdf.sh') }}
 
       - name: Cache SwiftPM artifacts & checkouts
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             .build/artifacts
@@ -91,7 +91,7 @@ jobs:
             swiftpm-${{ runner.arch }}-
 
       - name: Cache bundled fonts & runtime (.vendor/fonts, .vendor/runtime)
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             .vendor/fonts
